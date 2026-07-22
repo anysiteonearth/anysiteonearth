@@ -228,3 +228,61 @@ export interface TripTwinResult {
     export_1080p: Partial<Record<TwinCameraMode, string>>;
   };
 }
+
+export type SiteSceneStatus = ScaleAnalysisStatus;
+
+export interface SiteSceneObject {
+  id: string;
+  kind: 'building' | 'vegetation' | string;
+  group_id: string;
+  transform: {
+    position: [number, number, number];
+    rotation: [number, number, number];
+    scale: [number, number, number];
+  };
+  visible: boolean;
+  appearance?: { opacity?: number };
+  provenance: {
+    geometry: string;
+    appearance: string;
+    state: 'observed' | 'inferred' | 'simulated' | string;
+    confidence: number;
+  };
+}
+
+export interface SiteSceneManifest {
+  type: 'SiteScene';
+  version: string;
+  scene_id: string;
+  revision: number;
+  extent: Region;
+  extent_m: { width: number; height: number };
+  seed: number;
+  season: ScaleSeason;
+  archetype: string;
+  gaussian: {
+    primary_visual: boolean;
+    format: string;
+    asset: string;
+    count: number;
+    groups: Array<{ id: string; kind: string; range: [number, number];
+      provenance: string; confidence: number; visible: boolean }>;
+  };
+  objects: SiteSceneObject[];
+  environment: { season: string; weather: string; time_of_day: number };
+  capabilities: { manual_gaussian_edit: boolean; ai_gaussian_edit: boolean;
+    capture_reconstruction: boolean };
+  sources: Array<{ name: string; state: string; quality?: number }>;
+}
+
+export interface SiteSceneResult {
+  manifest: SiteSceneManifest;
+  assets: { scene: string; gaussian: string };
+}
+
+export interface SiteSceneOperation {
+  type: 'transform_group' | 'set_visibility' | 'delete_selection' |
+    'set_splat_properties' | 'replace_archetype' | 'set_environment';
+  target_ids: string[];
+  payload: Record<string, unknown>;
+}
