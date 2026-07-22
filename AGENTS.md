@@ -9,6 +9,10 @@
 
 纯静态部署（Cloudflare Pages），无后端服务器，所有数据处理均在客户端完成。
 
+> 2026-07 update: the legacy coordinate/preview surface remains statically exported,
+> while `/studio` uses the separately deployed `services/scale` FastAPI worker to compile,
+> secure, revise and stream Gaussian `SiteScene` assets.
+
 Tech stack: Next.js 14 · React 18 · TypeScript · Three.js · Leaflet · Tailwind CSS
 
 ---
@@ -68,6 +72,14 @@ src/
 - `PlaneGeometry` 128×128 顶点，按高程图逐顶点位移，`TERRAIN_H_SCALE = 1.5`
 - `MeshStandardMaterial`（PBR），贴 ESRI 卫星纹理，roughness=0.88
 - 光照：`HemisphereLight`（天空/地面）+ 暖色平行光（带阴影）+ 冷色天光补光
+
+### Phase 4 — Gaussian World Studio ✅ foundation
+
+- `/studio`：1×1 km、桌面优先的 3DGS 生成与对象编辑界面。
+- `services/scale/scale/scene.py`：Terrarium DEM + ESRI 卫星颜色 + 可插拔视觉模型，输出标准 3DGS PLY。
+- `POST /v1/scenes`：匿名私密 view/edit token、异步 worker、revision 和 provenance。
+- SuperSplat Viewer 在构建时复制到 `public/splat-viewer/`；不要提交生成目录。
+- AI ROI 编辑与采集重建只有配置真实 GPU worker 后才启用，禁止伪造完成状态。
 
 ---
 
