@@ -2,9 +2,9 @@ from datetime import date
 
 import httpx
 
-from scale.schemas import AnalysisCreate, TwinCreate
+from scale.schemas import AnalysisCreate, SceneCreate, TwinCreate
 from scale.storage import MemoryRepository
-from scale.worker import process_one, process_twin
+from scale.worker import process_one, process_scene, process_twin
 
 
 class StubPipeline:
@@ -78,3 +78,21 @@ def test_worker_completes_trip_twin_job():
     completed = repository.get_twin(twin["twin_id"])
     assert completed["status"] == "completed"
     assert completed["result"]["manifest"]["twin_id"] == str(twin["twin_id"])
+
+
+class StubSceneCompiler:
+    def compile(self, scene_id, request, progress):
+        progress("encoding_gaussian_assets", 78)
+        return {"manifest": {"type": "SiteScene", "scene_id": str(scene_id)}, "assets": {}}
+
+
+def test_worker_completes_site_scene_job():
+    repository = MemoryRepository()
+    created = repository.create_scene(SceneCreate.model_validate({
+        "bbox": {"west": 111.8209, "south": 27.5915, "east": 111.8311, "north": 27.6005},
+        "seed": 7,
+    }))
+    assert process_scene(repository, StubSceneCompiler())
+    completed = repository.get_scene(created["scene_id"])
+    assert completed["status"] == "completed"
+    assert completed["result"]["manifest"]["type"] == "SiteScene"
