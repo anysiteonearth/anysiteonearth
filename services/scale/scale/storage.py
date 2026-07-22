@@ -2,6 +2,7 @@ import json
 import base64
 import hashlib
 import hmac
+import secrets
 import threading
 import time
 from copy import deepcopy
@@ -13,11 +14,15 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 import httpx
 
-from .schemas import AnalysisCreate, AnalysisStatus, TwinCreate
+from .schemas import AnalysisCreate, AnalysisStatus, SceneCreate, TwinCreate
 
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 class Repository(Protocol):
@@ -36,6 +41,13 @@ class Repository(Protocol):
     def get_twin(self, twin_id: UUID) -> dict[str, Any] | None: ...
     def claim_twin(self) -> dict[str, Any] | None: ...
     def update_twin(self, twin_id: UUID, **changes: Any) -> None: ...
+    def create_scene(self, request: SceneCreate) -> dict[str, Any]: ...
+    def get_scene(self, scene_id: UUID) -> dict[str, Any] | None: ...
+    def claim_scene(self) -> dict[str, Any] | None: ...
+    def update_scene(self, scene_id: UUID, **changes: Any) -> None: ...
+    def authorize_scene(self, scene_id: UUID, token: str, edit: bool = False) -> bool: ...
+    def create_scene_revision(self, scene_id: UUID, base_revision: int,
+                              operations: list[dict[str, Any]], manifest: dict[str, Any]) -> int: ...
 
 
 class MemoryRepository:
@@ -45,6 +57,8 @@ class MemoryRepository:
         self.gps_traces: dict[UUID, dict[str, Any]] = {}
         self.layers: dict[tuple[UUID, str], dict[str, Any]] = {}
         self.twins: dict[UUID, dict[str, Any]] = {}
+        self.scenes: dict[UUID, dict[str, Any]] = {}
+        self.scene_revisions: dict[UUID, list[dict[str, Any]]] = {}
         self.lock = threading.Lock()
 
     def create_analysis(self, request: AnalysisCreate) -> dict[str, Any]:
@@ -148,6 +162,58 @@ class MemoryRepository:
     def update_twin(self, twin_id: UUID, **changes: Any) -> None:
         with self.lock:
             self.twins[twin_id].update(changes, updated_at=now())
+
+    def create_scene(self, request: SceneCreate) -> dict[str, Any]:
+        scene_id, stamp = uuid4(), now()
+        view_token, edit_token = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
+        item = {"scene_id": scene_id, "request": request.model_dump(mode="json"),
+                "status": "queued", "stage": "waiting_for_worker", "progress": 0,
+                "current_revision": 0, "created_at": stamp, "updated_at": stamp,
+                "error": None, "result": None,
+                "view_token_hash": token_hash(view_token), "edit_token_hash": token_hash(edit_token)}
+        with self.lock:
+            self.scenes[scene_id] = item
+            self.scene_revisions[scene_id] = []
+        return deepcopy(item) | {"view_token": view_token, "edit_token": edit_token}
+
+    def get_scene(self, scene_id: UUID) -> dict[str, Any] | None:
+        with self.lock:
+            item = self.scenes.get(scene_id)
+            return deepcopy(item) if item else None
+
+    def claim_scene(self) -> dict[str, Any] | None:
+        with self.lock:
+            item = next((value for value in self.scenes.values() if value["status"] == "queued"), None)
+            if item:
+                item.update(status="acquiring", stage="sampling_observed_dem", progress=5,
+                            updated_at=now())
+            return deepcopy(item) if item else None
+
+    def update_scene(self, scene_id: UUID, **changes: Any) -> None:
+        with self.lock:
+            self.scenes[scene_id].update(changes, updated_at=now())
+
+    def authorize_scene(self, scene_id: UUID, token: str, edit: bool = False) -> bool:
+        item = self.get_scene(scene_id)
+        if not item or not token:
+            return False
+        expected = item["edit_token_hash"] if edit else item["view_token_hash"]
+        return secrets.compare_digest(expected, token_hash(token)) or (
+            not edit and secrets.compare_digest(item["edit_token_hash"], token_hash(token)))
+
+    def create_scene_revision(self, scene_id: UUID, base_revision: int,
+                              operations: list[dict[str, Any]], manifest: dict[str, Any]) -> int:
+        with self.lock:
+            item = self.scenes[scene_id]
+            if item["current_revision"] != base_revision:
+                raise ValueError("scene revision conflict")
+            revision = base_revision + 1
+            self.scene_revisions[scene_id].append({"revision": revision, "operations": operations,
+                                                   "manifest": deepcopy(manifest), "created_at": now()})
+            item.update(current_revision=revision,
+                        result={**(item.get("result") or {}), "manifest": deepcopy(manifest)},
+                        updated_at=now())
+            return revision
 
 
 class PostgresRepository:
@@ -330,6 +396,76 @@ class PostgresRepository:
         values.append(twin_id)
         with self.pool.connection() as connection:
             connection.execute(f"UPDATE scale.trip_twins SET {', '.join(assignments)} WHERE id=%s", values)
+
+    def create_scene(self, request: SceneCreate) -> dict[str, Any]:
+        scene_id, view_token, edit_token = uuid4(), secrets.token_urlsafe(24), secrets.token_urlsafe(32)
+        with self.pool.connection() as connection:
+            row = connection.execute("""
+                INSERT INTO scale.site_scenes
+                  (id,request,status,stage,progress,view_token_hash,edit_token_hash)
+                VALUES (%s,%s::jsonb,'queued','waiting_for_worker',0,%s,%s)
+                RETURNING id AS scene_id,request,status,stage,progress,current_revision,
+                          created_at,updated_at,error,result,view_token_hash,edit_token_hash
+            """, (scene_id, json.dumps(request.model_dump(mode="json")), token_hash(view_token),
+                    token_hash(edit_token))).fetchone()
+        return row | {"view_token": view_token, "edit_token": edit_token}
+
+    def get_scene(self, scene_id: UUID) -> dict[str, Any] | None:
+        with self.pool.connection() as connection:
+            return connection.execute("""
+                SELECT id AS scene_id,request,status,stage,progress,current_revision,
+                       created_at,updated_at,error,result,view_token_hash,edit_token_hash
+                FROM scale.site_scenes WHERE id=%s
+            """, (scene_id,)).fetchone()
+
+    def claim_scene(self) -> dict[str, Any] | None:
+        with self.pool.connection() as connection:
+            with connection.transaction():
+                row = connection.execute("SELECT * FROM scale.claim_site_scene()").fetchone()
+                if row:
+                    row["scene_id"] = row.pop("id")
+                return row
+
+    def update_scene(self, scene_id: UUID, **changes: Any) -> None:
+        allowed = {"status", "stage", "progress", "error", "result", "current_revision"}
+        updates = {key: value for key, value in changes.items() if key in allowed}
+        assignments, values = [], []
+        for key, value in updates.items():
+            assignments.append(f"{key}=%s::jsonb" if key in {"error", "result"} else f"{key}=%s")
+            values.append(json.dumps(value) if key in {"error", "result"} and value is not None else value)
+        assignments.append("updated_at=now()")
+        values.append(scene_id)
+        with self.pool.connection() as connection:
+            connection.execute(f"UPDATE scale.site_scenes SET {', '.join(assignments)} WHERE id=%s", values)
+
+    def authorize_scene(self, scene_id: UUID, token: str, edit: bool = False) -> bool:
+        item = self.get_scene(scene_id)
+        if not item or not token:
+            return False
+        supplied = token_hash(token)
+        return secrets.compare_digest(item["edit_token_hash" if edit else "view_token_hash"], supplied) or (
+            not edit and secrets.compare_digest(item["edit_token_hash"], supplied))
+
+    def create_scene_revision(self, scene_id: UUID, base_revision: int,
+                              operations: list[dict[str, Any]], manifest: dict[str, Any]) -> int:
+        with self.pool.connection() as connection:
+            with connection.transaction():
+                row = connection.execute(
+                    "SELECT current_revision FROM scale.site_scenes WHERE id=%s FOR UPDATE", (scene_id,)
+                ).fetchone()
+                if not row or row["current_revision"] != base_revision:
+                    raise ValueError("scene revision conflict")
+                revision = base_revision + 1
+                connection.execute("""
+                    INSERT INTO scale.scene_revisions(scene_id,revision,operations,manifest)
+                    VALUES (%s,%s,%s::jsonb,%s::jsonb)
+                """, (scene_id, revision, json.dumps(operations), json.dumps(manifest)))
+                connection.execute("""
+                    UPDATE scale.site_scenes SET current_revision=%s,
+                      result=jsonb_set(COALESCE(result,'{}'::jsonb),'{manifest}',%s::jsonb),updated_at=now()
+                    WHERE id=%s
+                """, (revision, json.dumps(manifest), scene_id))
+                return revision
 
 
 class PostgrestRepository:
@@ -579,6 +715,64 @@ class PostgrestRepository:
         payload["updated_at"] = now().isoformat()
         self._request_with_retry("PATCH", f"{self.base_url}/trip_twins",
             headers=self._headers(), params={"id": f"eq.{twin_id}"}, json=payload)
+
+    def create_scene(self, request: SceneCreate) -> dict[str, Any]:
+        scene_id, view_token, edit_token = uuid4(), secrets.token_urlsafe(24), secrets.token_urlsafe(32)
+        response = self.client.post(f"{self.base_url}/site_scenes",
+            headers=self._headers("return=representation"), json={
+                "id": str(scene_id), "request": request.model_dump(mode="json"), "status": "queued",
+                "stage": "waiting_for_worker", "progress": 0,
+                "view_token_hash": token_hash(view_token), "edit_token_hash": token_hash(edit_token)})
+        response.raise_for_status()
+        row = response.json()[0]
+        row["scene_id"] = row.pop("id")
+        return row | {"view_token": view_token, "edit_token": edit_token}
+
+    def get_scene(self, scene_id: UUID) -> dict[str, Any] | None:
+        response = self._request_with_retry("GET", f"{self.base_url}/site_scenes",
+            headers=self._headers(), params={"id": f"eq.{scene_id}", "limit": "1"})
+        rows = response.json()
+        if not rows:
+            return None
+        rows[0]["scene_id"] = rows[0].pop("id")
+        return rows[0]
+
+    def claim_scene(self) -> dict[str, Any] | None:
+        response = self.client.post(f"{self.base_url}/rpc/claim_site_scene",
+                                    headers=self._headers(), json={})
+        response.raise_for_status()
+        rows = response.json()
+        if not rows:
+            return None
+        rows[0]["scene_id"] = rows[0].pop("id")
+        return rows[0]
+
+    def update_scene(self, scene_id: UUID, **changes: Any) -> None:
+        allowed = {"status", "stage", "progress", "error", "result", "current_revision"}
+        payload = {key: value for key, value in changes.items() if key in allowed}
+        payload["updated_at"] = now().isoformat()
+        self._request_with_retry("PATCH", f"{self.base_url}/site_scenes",
+            headers=self._headers(), params={"id": f"eq.{scene_id}"}, json=payload)
+
+    def authorize_scene(self, scene_id: UUID, token: str, edit: bool = False) -> bool:
+        item = self.get_scene(scene_id)
+        if not item or not token:
+            return False
+        supplied = token_hash(token)
+        return secrets.compare_digest(item["edit_token_hash" if edit else "view_token_hash"], supplied) or (
+            not edit and secrets.compare_digest(item["edit_token_hash"], supplied))
+
+    def create_scene_revision(self, scene_id: UUID, base_revision: int,
+                              operations: list[dict[str, Any]], manifest: dict[str, Any]) -> int:
+        # SQL function keeps the optimistic update and immutable revision insert atomic.
+        response = self.client.post(f"{self.base_url}/rpc/apply_scene_revision",
+            headers=self._headers(), json={"p_scene_id": str(scene_id),
+                "p_base_revision": base_revision, "p_operations": operations,
+                "p_manifest": manifest})
+        if response.status_code == 409 or "scene revision conflict" in response.text:
+            raise ValueError("scene revision conflict")
+        response.raise_for_status()
+        return int(response.json())
 
 
 def create_repository(
