@@ -3,7 +3,10 @@ import {
   ScaleActivity,
   ScaleAnalysisStatus,
   ScaleFeatureCollection,
+  ScaleSeason,
   TripTwinResult,
+  SiteSceneOperation,
+  SiteSceneResult,
   TwinCameraMode,
   TwinScenario,
 } from '@/types';
@@ -18,6 +21,56 @@ export function scaleTileUrl(id: string, layer: string, season: string): string 
 
 export function scaleAssetUrl(path: string): string {
   return path.startsWith('http') ? path : `${SCALE_API_BASE}${path}`;
+}
+
+export interface SiteSceneCredentials {
+  sceneId: string;
+  viewToken: string;
+  editToken: string;
+}
+
+export async function startSiteScene(
+  bbox: Region,
+  seed = 8,
+  season: ScaleSeason = 'summer',
+): Promise<SiteSceneCredentials> {
+  const payload = await parseResponse<{ scene_id: string; view_token: string; edit_token: string }>(
+    await fetch(`${SCALE_API_BASE}/v1/scenes`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bbox, seed, season, quality: 'standard', archetype: 'south_china_rural' }),
+    }),
+  );
+  return { sceneId: payload.scene_id, viewToken: payload.view_token, editToken: payload.edit_token };
+}
+
+export async function getSiteScene(sceneId: string, viewToken: string): Promise<{
+  status: ScaleAnalysisStatus; stage: string; progress: number; current_revision: number;
+  error?: ScaleAnalysis['error'];
+}> {
+  return parseResponse(await fetch(
+    `${SCALE_API_BASE}/v1/scenes/${sceneId}?view_token=${encodeURIComponent(viewToken)}`,
+  ));
+}
+
+export async function getSiteSceneResult(sceneId: string, viewToken: string): Promise<SiteSceneResult> {
+  return parseResponse(await fetch(
+    `${SCALE_API_BASE}/v1/scenes/${sceneId}/result?view_token=${encodeURIComponent(viewToken)}`,
+  ));
+}
+
+export function siteSceneAssetUrl(path: string, viewToken: string): string {
+  const base = scaleAssetUrl(path);
+  return `${base}${base.includes('?') ? '&' : '?'}view_token=${encodeURIComponent(viewToken)}`;
+}
+
+export async function saveSiteSceneRevision(sceneId: string, editToken: string,
+  baseRevision: number, operations: SiteSceneOperation[]): Promise<{
+    revision: number; manifest: SiteSceneResult['manifest'];
+  }> {
+  return parseResponse(await fetch(`${SCALE_API_BASE}/v1/scenes/${sceneId}/revisions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Scene-Edit-Token': editToken },
+    body: JSON.stringify({ base_revision: baseRevision, operations }),
+  }));
 }
 
 export async function startTripTwin(analysisId: string, routeId: string,
