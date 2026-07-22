@@ -139,24 +139,8 @@ export default function AnysiteExperience({ productName, standalone = false }: A
       setStatus('Select the reticle target first, then start manual 3D modeling.');
       return;
     }
-
-    const data = satelliteData ?? buildSatelliteData(coordinates);
-    setSatelliteData(data);
-    setIsGenerating(true);
-    setStatus('Manual 3D modeling started. Building local terrain and surface layers...');
-
-    try {
-      const { SceneGenerator } = await import('@/lib/sceneGenerator');
-      const generator = new SceneGenerator();
-      const scene = await generator.generateScene3D(data, coordinates);
-      setSceneData(scene);
-      setStatus('Manual 3D terrain preview is ready beside the globe.');
-    } catch (error) {
-      console.error(error);
-      setStatus('3D generation failed. The satellite preview remains available.');
-    } finally {
-      setIsGenerating(false);
-    }
+    const query = new URLSearchParams({ lat: String(coordinates.lat), lng: String(coordinates.lng) });
+    window.location.assign(`/studio?${query}`);
   };
 
   return (
@@ -246,7 +230,7 @@ export default function AnysiteExperience({ productName, standalone = false }: A
                 </button>
                 <button type="button" className="experience-primary" onClick={generateScene} disabled={!coordinates || isGenerating}>
                   {isGenerating ? <Loader2 size={16} className="is-spinning" /> : <Orbit size={16} />}
-                  <span>{isGenerating ? 'Modeling' : 'Generate 3D'}</span>
+                  <span>{isGenerating ? 'Opening' : 'Gaussian Studio'}</span>
                 </button>
               </div>
 
