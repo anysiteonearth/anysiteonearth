@@ -2,6 +2,9 @@
 
 Static site for `anysiteonearth.re8ch.com`，归属于 RE8CH 网站家族的地理空间子项目。
 
+`/studio` 提供 Gaussian World Studio：从 1×1 km 选区生成私密、明确标注推测来源的
+3D Gaussian 地理场景，并保存稳定对象分组、编辑 revision 与观测/推测 provenance。
+
 - Source/output: `dist/`
 - Base domain: `anysiteonearth.re8ch.com`
 - Recommended: 与 `ledger-site` 一致，保留构建产物便于静态部署
