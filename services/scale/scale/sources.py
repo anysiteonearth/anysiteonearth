@@ -799,15 +799,21 @@ class CopernicusDemSource:
                     for item in items if "data" in item.assets]
         try:
             output: list[float | None] = []
-            for lng, lat in points:
-                elevation = None
-                for dataset in datasets:
-                    project = Transformer.from_crs("EPSG:4326", dataset.crs, always_xy=True)
-                    value = next(dataset.sample([project.transform(lng, lat)]))[0]
+            output = [None] * len(points)
+            remaining = list(range(len(points)))
+            for dataset in datasets:
+                if not remaining:
+                    break
+                project = Transformer.from_crs("EPSG:4326", dataset.crs, always_xy=True)
+                coordinates = [project.transform(*points[index]) for index in remaining]
+                values = [float(sample[0]) for sample in dataset.sample(coordinates)]
+                next_remaining = []
+                for index, value in zip(remaining, values):
                     if np.isfinite(value) and value > -1000:
-                        elevation = float(value)
-                        break
-                output.append(elevation)
+                        output[index] = value
+                    else:
+                        next_remaining.append(index)
+                remaining = next_remaining
             return output
         finally:
             for dataset in datasets:
