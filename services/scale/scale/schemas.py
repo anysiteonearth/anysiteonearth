@@ -225,3 +225,85 @@ class TwinView(TwinAccepted):
     updated_at: datetime
     error: ErrorBody | None = None
     result: dict[str, Any] | None = None
+
+
+class SceneQuality(str, Enum):
+    draft = "draft"
+    standard = "standard"
+    high = "high"
+
+
+class SceneCreate(BaseModel):
+    bbox: BBox
+    seed: int = Field(default=8, ge=0, le=2_147_483_647)
+    season: Literal["winter", "spring", "summer", "autumn"] = "summer"
+    quality: SceneQuality = SceneQuality.standard
+    archetype: Literal["south_china_rural"] = "south_china_rural"
+
+
+class SceneAccepted(BaseModel):
+    scene_id: UUID
+    status: AnalysisStatus
+    stage: str
+    view_token: str
+    edit_token: str
+
+
+class SceneView(BaseModel):
+    scene_id: UUID
+    status: AnalysisStatus
+    stage: str
+    progress: int = Field(ge=0, le=100)
+    current_revision: int = Field(ge=0)
+    created_at: datetime
+    updated_at: datetime
+    error: ErrorBody | None = None
+
+
+class SceneOperation(BaseModel):
+    type: Literal[
+        "transform_group", "set_visibility", "delete_selection",
+        "set_splat_properties", "replace_archetype", "set_environment",
+    ]
+    target_ids: list[str] = Field(default_factory=list, max_length=5000)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class SceneRevisionCreate(BaseModel):
+    base_revision: int = Field(ge=0)
+    operations: list[SceneOperation] = Field(min_length=1, max_length=250)
+
+
+class SceneRevisionAccepted(BaseModel):
+    scene_id: UUID
+    revision: int
+    manifest: dict[str, Any]
+
+
+class SceneAiEditCreate(BaseModel):
+    base_revision: int = Field(ge=0)
+    prompt: str = Field(min_length=3, max_length=1000)
+    edit_type: Literal[
+        "repaint_appearance", "replace_vegetation", "replace_building_style", "change_season"
+    ]
+    target_ids: list[str] = Field(min_length=1, max_length=1000)
+
+
+class Coordinates(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+class SceneCaptureCreate(BaseModel):
+    filename: str = Field(min_length=1, max_length=240)
+    content_type: Literal["video/mp4", "application/zip"]
+    size_bytes: int = Field(gt=0, le=5_000_000_000)
+    gps_hint: Coordinates | None = None
+
+
+class SceneJobAccepted(BaseModel):
+    job_id: UUID
+    scene_id: UUID
+    status: AnalysisStatus
+    stage: str
+    upload_url: str | None = None
