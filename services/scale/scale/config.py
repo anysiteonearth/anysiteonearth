@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     twin_asset_dir: Path = Path("/var/cache/scale/twins")
     twin_sample_spacing_m: float = 75
     twin_preview_seconds: int = 18
+    scene_asset_dir: Path = Path("/var/cache/scale/scenes")
+    scene_max_side_km: float = 1.5
+    scene_gpu_enabled: bool = False
+    scene_gpu_command: str = ""
+    scene_generation_base_url: str = ""
+    scene_generation_api_key: str = ""
+    scene_generation_model: str = ""
 
     @property
     def allowed_origins(self) -> list[str]:
