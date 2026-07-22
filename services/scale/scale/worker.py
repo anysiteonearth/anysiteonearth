@@ -7,11 +7,12 @@ import httpx
 
 from .config import Settings, settings
 from .pipeline import ScalePipeline
-from .schemas import AnalysisCreate, AnalysisStatus
+from .schemas import AnalysisCreate, AnalysisStatus, SceneCreate
 from .sources import SourceError
 from .storage import Repository, create_repository
 from .schemas import TwinCreate
 from .twin import TwinCompiler, TwinError
+from .scene import SiteSceneCompiler, SceneError
 
 logger = logging.getLogger("scale.worker")
 
@@ -125,6 +126,35 @@ def process_twin(repository: Repository, compiler: TwinCompiler) -> bool:
     return True
 
 
+def process_scene(repository: Repository, compiler: SiteSceneCompiler) -> bool:
+    item = repository.claim_scene()
+    if item is None:
+        return False
+    scene_id = UUID(str(item["scene_id"]))
+    try:
+        request = SceneCreate.model_validate(item["request"])
+
+        def progress(stage: str, value: int) -> None:
+            repository.update_scene(scene_id, status=(
+                AnalysisStatus.acquiring.value if value < 40 else
+                AnalysisStatus.processing.value if value < 75 else
+                AnalysisStatus.inferencing.value), stage=stage, progress=value)
+
+        result = compiler.compile(scene_id, request, progress)
+        repository.update_scene(scene_id, status=AnalysisStatus.completed.value,
+                                stage="completed", progress=100, result=result, error=None)
+    except SceneError as error:
+        repository.update_scene(scene_id, status=AnalysisStatus.failed.value, stage="failed",
+            progress=100, error={"code": error.code, "message": str(error),
+                                 "retryable": error.retryable, "details": {}})
+    except Exception as error:
+        logger.exception("Site scene %s failed", scene_id)
+        repository.update_scene(scene_id, status=AnalysisStatus.failed.value, stage="failed",
+            progress=100, error={"code": "SCENE_PIPELINE_FAILED", "message": str(error),
+                                 "retryable": False, "details": {}})
+    return True
+
+
 def run_worker(
     repository: Repository,
     app_settings: Settings = settings,
@@ -132,11 +162,14 @@ def run_worker(
 ) -> None:
     pipeline = ScalePipeline(app_settings)
     twin_compiler = TwinCompiler(app_settings)
+    scene_compiler = SiteSceneCompiler(app_settings)
     while not (stop and stop.is_set()):
         try:
             processed = process_one(repository, pipeline)
             if not processed:
                 processed = process_twin(repository, twin_compiler)
+            if not processed:
+                processed = process_scene(repository, scene_compiler)
         except Exception:
             logger.exception("Queue backend unavailable; retrying after backoff")
             time.sleep(max(5, app_settings.worker_poll_seconds))
