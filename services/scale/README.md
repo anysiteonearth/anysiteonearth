@@ -85,5 +85,23 @@ cache PVC in both deployments. Apply `006_trip_twins.sql` before rollout.
 Private GeoJSON LineString or GPX traces are submitted through `/v1/gps-traces`;
 two independent supporting observers are required for `verified`.
 
+## Gaussian site scenes
+
+`POST /v1/scenes` creates a private, asynchronous 1×1 km `SiteScene`. The response
+contains a view token for share links and a separate edit token that is returned only
+once. The compiler samples AWS Terrarium DEM tiles in metres, creates a deterministic southern
+China rural semantic layout, and writes a genuine 3DGS PLY with stable Gaussian group
+ranges. `/studio` renders that asset with the self-hosted SuperSplat Viewer.
+
+Poll `GET /v1/scenes/{id}?view_token=...`, then fetch
+`GET /v1/scenes/{id}/result?view_token=...`. Save object transforms, visibility and
+appearance changes through `POST /v1/scenes/{id}/revisions` with the
+`X-Scene-Edit-Token` header. Each save produces an immutable manifest and revised PLY.
+
+Set `SCALE_SCENE_ASSET_DIR` to durable shared storage. `SCALE_SCENE_GPU_ENABLED=false`
+is the safe default: AI ROI editing and uploaded capture reconstruction return an
+explicit capability error until deployment-specific GPU and object-storage adapters
+are configured; they never return simulated success.
+
 Source limitations and acquisition failures are returned in result metadata;
 the engine never substitutes generated imagery or invented spectral values.
