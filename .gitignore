@@ -10,5 +10,11 @@ node_modules/
 out/
 tsconfig.tsbuildinfo
 dist/
+public/splat-viewer/
 bin/
 package-lock.json
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+*.py[cod]

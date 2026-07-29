@@ -1,0 +1,163 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: scale-cache
+  namespace: anysite
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scale-api
+  namespace: anysite
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: scale-api}
+  template:
+    metadata:
+      labels: {app: scale-api}
+    spec:
+      serviceAccountName: anysite-runtime
+      nodeSelector:
+        kubernetes.io/hostname: r640
+      tolerations:
+        - {key: dedicated, operator: Equal, value: pg-re8ch, effect: NoSchedule}
+      containers:
+        - name: api
+          image: registry.re8ch.com/anysite/scale:1.4.1-20260728.1
+          imagePullPolicy: Never
+          args: [uvicorn, scale.api:app, --host, 0.0.0.0, --port, "8000"]
+          ports:
+            - {name: http, containerPort: 8000}
+          env:
+            - name: SCALE_DATABASE_URL
+              value: http://10.43.70.93:3000
+            - name: SCALE_POSTGREST_JWT_SECRET
+              valueFrom:
+                secretKeyRef: {name: anysite-db-credentials, key: PGRST_JWT_SECRET}
+            - {name: SCALE_EMBEDDED_WORKER, value: "false"}
+            - {name: SCALE_SCENE_ASSET_DIR, value: "/var/cache/scale/scenes"}
+            - {name: SCALE_SCENE_GPU_ENABLED, value: "false"}
+            - {name: SCALE_CORS_ORIGINS, value: "https://anysiteonearth.re8ch.com,https://anysiteonearth.pages.dev,https://agent-scale-v1-1.anysiteonearth.pages.dev,https://agent-scale-v1-1-ek2j.anysiteonearth.pages.dev,http://localhost:3000"}
+            - {name: SCALE_SENTINEL1_COLLECTION, value: "sentinel-1-rtc"}
+            - {name: SCALE_ERA5_URL, value: "https://archive-api.open-meteo.com/v1/archive"}
+          volumeMounts:
+            - {name: cache, mountPath: /var/cache/scale}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+      volumes:
+        - name: cache
+          persistentVolumeClaim: {claimName: scale-cache}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scale-worker
+  namespace: anysite
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: scale-worker}
+  template:
+    metadata:
+      labels: {app: scale-worker}
+    spec:
+      serviceAccountName: anysite-runtime
+      nodeSelector:
+        kubernetes.io/hostname: r640
+      tolerations:
+        - {key: dedicated, operator: Equal, value: pg-re8ch, effect: NoSchedule}
+      containers:
+        - name: worker
+          image: registry.re8ch.com/anysite/scale:1.4.0-20260723.1
+          imagePullPolicy: Never
+          args: [python, -m, scale.worker]
+          env:
+            - name: SCALE_DATABASE_URL
+              value: http://10.43.70.93:3000
+            - name: SCALE_POSTGREST_JWT_SECRET
+              valueFrom:
+                secretKeyRef: {name: anysite-db-credentials, key: PGRST_JWT_SECRET}
+            - {name: SCALE_SCENE_ASSET_DIR, value: "/var/cache/scale/scenes"}
+            - {name: SCALE_SCENE_GPU_ENABLED, value: "false"}
+            - {name: SCALE_SENTINEL1_COLLECTION, value: "sentinel-1-rtc"}
+            - {name: SCALE_ERA5_URL, value: "https://archive-api.open-meteo.com/v1/archive"}
+          volumeMounts:
+            - {name: cache, mountPath: /var/cache/scale}
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {cpu: "2", memory: 4Gi}
+      volumes:
+        - name: cache
+          persistentVolumeClaim: {claimName: scale-cache}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scale-api
+  namespace: anysite
+spec:
+  selector: {app: scale-api}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: scale-strip-prefix
+  namespace: anysite
+spec:
+  stripPrefix:
+    prefixes:
+      - /anysite/scale
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: scale-api
+  namespace: anysite
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: api.re8ch.com
+      http:
+        paths:
+          - path: /anysite/scale
+            pathType: Prefix
+            backend:
+              service:
+                name: scale-api
+                port:
+                  name: http
+    # Direct regional aliases keep RoveMap usable when the weighted api root
+    # has an unhealthy acceleration edge. TLS remains owned by regional edge.
+    - host: api-shanghai217.re8ch.com
+      http:
+        paths:
+          - path: /anysite/scale
+            pathType: Prefix
+            backend:
+              service:
+                name: scale-api
+                port:
+                  name: http
+    - host: api-guangzhou24.re8ch.com
+      http:
+        paths:
+          - path: /anysite/scale
+            pathType: Prefix
+            backend:
+              service:
+                name: scale-api
+                port:
+                  name: http
