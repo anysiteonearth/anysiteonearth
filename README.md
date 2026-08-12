@@ -62,6 +62,12 @@ NEXT_PUBLIC_BRAND_ASSETS_BASE_URL=https://zh-brand-assets.re8ch.com
 Scale v1 使用 OpenStreetMap 已知道路与免费的 Sentinel-2 L2A 数据，为杨市镇
 约 24×24 km 试点区生成徒步、Gravel Bike、普通汽车和四驱车适应性评分。
 它明确工作在 10 m 环境分析尺度，不把 Sentinel-2 插值结果表述为窄小路检测。
+地图检查器支持人工确认、否定、重新描线，以及记录路面、分活动通行性、障碍和
+现场证据。每次修改保留模型原始几何和独立 revision，并生成待复核训练样本；
+单条匿名反馈只标记为 `human_supported`，不会冒充已验证真值。
+Scale 1.6 进一步提供主动学习采样、QField 离线任务包、独立证据复核、拒绝回滚、
+冲突裁决、脱敏证据时间线、世界版本指纹和训练就绪度。匿名 GPS 轨迹不能通过
+几何微调伪装成多个观察者；只有两个不同的私有采集人标识才能晋级为 `verified`。
 
 本地启动方式见 [`services/scale/README.md`](services/scale/README.md)；前端通过
 `NEXT_PUBLIC_SCALE_API_BASE` 指向 Scale API。
