@@ -1,4 +1,6 @@
 import logging
+import os
+import shutil
 import time
 from threading import Event
 from uuid import UUID
@@ -13,6 +15,9 @@ from .storage import Repository, create_repository
 from .schemas import TwinCreate
 from .twin import TwinCompiler, TwinError
 from .scene import SiteSceneCompiler, SceneError
+from .learning import approved_learning_csv, learning_readiness
+from .model_promotion import BASELINE_VERSION, activate, active_version, promote
+from .training import train
 
 logger = logging.getLogger("scale.worker")
 
@@ -155,6 +160,62 @@ def process_scene(repository: Repository, compiler: SiteSceneCompiler) -> bool:
     return True
 
 
+def process_training(repository: Repository, app_settings: Settings) -> bool:
+    item = repository.claim_training_job()
+    if item is None:
+        return False
+    job_id = UUID(str(item["training_job_id"]))
+    version = str(item["version"])
+    operation = str(item.get("operation", "train"))
+    try:
+        def progress(stage: str, value: int) -> None:
+            repository.update_training_job(
+                job_id, status=AnalysisStatus.processing.value, stage=stage, progress=value)
+
+        registry = app_settings.learning_model_registry
+        registry.mkdir(parents=True, exist_ok=True)
+        if operation == "activate":
+            previous = item.get("previous_version") or active_version(registry) or BASELINE_VERSION
+            repository.update_training_job(
+                job_id, previous_version=previous, stage="validating_activation", progress=40)
+            manifest = activate(registry, version)
+            repository.update_training_job(
+                job_id, status=AnalysisStatus.completed.value, stage="activated", progress=100,
+                previous_version=previous, metrics=manifest.get("metrics"), error=None)
+            return True
+
+        approved = repository.list_feedback("approved", 100_000)
+        readiness = learning_readiness(approved)
+        if not readiness["production_training_ready"]:
+            raise ValueError("Approved labels no longer satisfy the production training gates")
+        candidate = registry / version
+        if candidate.exists():
+            progress("validating_recovered_candidate", 88)
+        else:
+            staging = registry / f".training-{job_id}"
+            if staging.exists():
+                shutil.rmtree(staging)
+            staging.mkdir()
+            labels_path = staging / "approved-labels.csv"
+            labels_path.write_text(approved_learning_csv(approved), encoding="utf-8")
+            progress("training_models", 25)
+            train(labels_path, staging, version, progress)
+            os.replace(staging, candidate)
+        progress("promoting_model", 92)
+        manifest = promote(registry, version)
+        repository.update_training_job(
+            job_id, status=AnalysisStatus.completed.value, stage="completed", progress=100,
+            metrics=manifest.get("metrics"), error=None)
+    except (Exception, SystemExit) as error:
+        logger.exception("Model training job %s failed", job_id)
+        repository.update_training_job(
+            job_id, status=AnalysisStatus.failed.value, stage="failed", progress=100,
+            error={"code": "MODEL_ACTIVATION_FAILED" if operation == "activate"
+                   else "MODEL_TRAINING_FAILED", "message": str(error),
+                   "retryable": False, "details": {}})
+    return True
+
+
 def run_worker(
     repository: Repository,
     app_settings: Settings = settings,
@@ -165,7 +226,9 @@ def run_worker(
     scene_compiler = SiteSceneCompiler(app_settings)
     while not (stop and stop.is_set()):
         try:
-            processed = process_one(repository, pipeline)
+            processed = process_training(repository, app_settings)
+            if not processed:
+                processed = process_one(repository, pipeline)
             if not processed:
                 processed = process_twin(repository, twin_compiler)
             if not processed:
