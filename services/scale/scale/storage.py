@@ -31,12 +31,29 @@ class Repository(Protocol):
     def claim_analysis(self) -> dict[str, Any] | None: ...
     def update_analysis(self, analysis_id: UUID, **changes: Any) -> None: ...
     def save_feedback(self, feedback: dict[str, Any]) -> UUID: ...
+    def get_feedback(self, feedback_id: UUID) -> dict[str, Any] | None: ...
+    def find_feedback_by_client_event(self, client_event_id: UUID) -> dict[str, Any] | None: ...
+    def list_target_feedback(self, analysis_id: UUID, target_type: str,
+                             target_id: str) -> list[dict[str, Any]]: ...
+    def list_feedback(self, review_state: str, limit: int = 100) -> list[dict[str, Any]]: ...
+    def review_feedback(self, feedback_id: UUID, decision: str, reviewer_id: str,
+                        note: str | None) -> dict[str, Any] | None: ...
+    def resolve_evidence_conflict(self, feedback_id: UUID, accept_new: bool,
+                                  reviewer_id: str, note: str) -> dict[str, Any] | None: ...
     def save_gps_trace(self, trace: dict[str, Any]) -> UUID: ...
-    def list_gps_traces(self, analysis_id: UUID, target_id: str) -> list[dict[str, Any]]: ...
+    def list_gps_traces(self, analysis_id: UUID, target_id: str,
+                        target_type: str | None = None) -> list[dict[str, Any]]: ...
     def revoke_gps_trace(self, trace_id: UUID) -> dict[str, Any] | None: ...
     def save_layers(self, analysis_id: UUID, layers: dict[str, Any]) -> None: ...
     def get_layer(self, analysis_id: UUID, layer_name: str) -> dict[str, Any] | None: ...
     def get_layers(self, analysis_id: UUID) -> dict[str, Any]: ...
+    def create_training_job(self, version: str, requested_by: str) -> dict[str, Any]: ...
+    def create_model_activation(self, version: str, requested_by: str,
+                                reason: str) -> dict[str, Any]: ...
+    def get_training_job(self, training_job_id: UUID) -> dict[str, Any] | None: ...
+    def list_training_jobs(self, limit: int = 20) -> list[dict[str, Any]]: ...
+    def claim_training_job(self) -> dict[str, Any] | None: ...
+    def update_training_job(self, training_job_id: UUID, **changes: Any) -> None: ...
     def create_twin(self, request: TwinCreate) -> dict[str, Any]: ...
     def get_twin(self, twin_id: UUID) -> dict[str, Any] | None: ...
     def claim_twin(self) -> dict[str, Any] | None: ...
@@ -56,6 +73,7 @@ class MemoryRepository:
         self.feedback: dict[UUID, dict[str, Any]] = {}
         self.gps_traces: dict[UUID, dict[str, Any]] = {}
         self.layers: dict[tuple[UUID, str], dict[str, Any]] = {}
+        self.training_jobs: dict[UUID, dict[str, Any]] = {}
         self.twins: dict[UUID, dict[str, Any]] = {}
         self.scenes: dict[UUID, dict[str, Any]] = {}
         self.scene_revisions: dict[UUID, list[dict[str, Any]]] = {}
@@ -105,17 +123,89 @@ class MemoryRepository:
     def save_feedback(self, feedback: dict[str, Any]) -> UUID:
         feedback_id = uuid4()
         with self.lock:
-            self.feedback[feedback_id] = {**feedback, "feedback_id": feedback_id}
+            self.feedback[feedback_id] = {**feedback, "feedback_id": feedback_id,
+                "review_state": "pending", "created_at": now(),
+                "reviewed_by": None, "review_note": None, "reviewed_at": None}
         return feedback_id
+
+    def find_feedback_by_client_event(self, client_event_id: UUID) -> dict[str, Any] | None:
+        with self.lock:
+            item = next((value for value in self.feedback.values()
+                         if str(value.get("client_event_id")) == str(client_event_id)), None)
+            return deepcopy(item) if item else None
+
+    def get_feedback(self, feedback_id: UUID) -> dict[str, Any] | None:
+        with self.lock:
+            item = self.feedback.get(feedback_id)
+            return deepcopy(item) if item else None
+
+    def list_target_feedback(self, analysis_id: UUID, target_type: str,
+                             target_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            values = [deepcopy(value) for value in self.feedback.values()
+                      if str(value["analysis_id"]) == str(analysis_id)
+                      and str(value["target_type"]) == target_type and value["target_id"] == target_id]
+        return sorted(values, key=lambda item: (str(item.get("created_at")), str(item["feedback_id"])))
+
+    def list_feedback(self, review_state: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self.lock:
+            values = [deepcopy(value) for value in self.feedback.values()
+                      if value.get("review_state") == review_state]
+        return values[:limit]
+
+    def review_feedback(self, feedback_id: UUID, decision: str, reviewer_id: str,
+                        note: str | None) -> dict[str, Any] | None:
+        with self.lock:
+            item = self.feedback.get(feedback_id)
+            if not item or item.get("review_state") != "pending":
+                return None
+            item["review_state"] = "approved" if decision == "approve" else "rejected"
+            item["reviewed_by"], item["review_note"], item["reviewed_at"] = reviewer_id, note, now()
+            if item.get("learning_sample"):
+                item["learning_sample"]["review_state"] = item["review_state"]
+            return deepcopy(item)
+
+    def resolve_evidence_conflict(self, feedback_id: UUID, accept_new: bool,
+                                  reviewer_id: str, note: str) -> dict[str, Any] | None:
+        with self.lock:
+            item = self.feedback.get(feedback_id)
+            if not item or item.get("review_state") != "pending":
+                return None
+            if accept_new:
+                for prior_id, prior in self.feedback.items():
+                    if prior_id == feedback_id or prior.get("review_state") != "approved":
+                        continue
+                    if (str(prior.get("analysis_id")) == str(item.get("analysis_id"))
+                            and prior.get("target_type") == item.get("target_type")
+                            and prior.get("target_id") == item.get("target_id")):
+                        prior["review_state"] = "rejected"
+                        prior.setdefault("adjudication_history", []).append({
+                            "decision": "superseded", "reviewer_id": reviewer_id,
+                            "note": note, "at": now().isoformat(),
+                        })
+                        if prior.get("learning_sample"):
+                            prior["learning_sample"]["review_state"] = "rejected"
+            state = "approved" if accept_new else "rejected"
+            item["review_state"] = state
+            item["reviewed_by"], item["review_note"], item["reviewed_at"] = reviewer_id, note, now()
+            item.setdefault("adjudication_history", []).append({
+                "decision": "accepted_new" if accept_new else "kept_canonical",
+                "reviewer_id": reviewer_id, "note": note, "at": now().isoformat(),
+            })
+            if item.get("learning_sample"):
+                item["learning_sample"]["review_state"] = state
+            return deepcopy(item)
 
     def save_gps_trace(self, trace: dict[str, Any]) -> UUID:
         trace_id = uuid4()
         self.gps_traces[trace_id] = {**deepcopy(trace), "trace_id": trace_id, "revoked_at": None}
         return trace_id
 
-    def list_gps_traces(self, analysis_id: UUID, target_id: str) -> list[dict[str, Any]]:
+    def list_gps_traces(self, analysis_id: UUID, target_id: str,
+                        target_type: str | None = None) -> list[dict[str, Any]]:
         return [deepcopy(item) for item in self.gps_traces.values()
                 if item["analysis_id"] == analysis_id and item["target_id"] == target_id
+                and (target_type is None or item["target_type"] == target_type)
                 and item.get("revoked_at") is None]
 
     def revoke_gps_trace(self, trace_id: UUID) -> dict[str, Any] | None:
@@ -136,6 +226,60 @@ class MemoryRepository:
     def get_layers(self, analysis_id: UUID) -> dict[str, Any]:
         return {name: deepcopy(value) for (owner, name), value in self.layers.items()
                 if owner == analysis_id}
+
+    def create_training_job(self, version: str, requested_by: str) -> dict[str, Any]:
+        return self._create_model_job(version, requested_by, "train", None)
+
+    def create_model_activation(self, version: str, requested_by: str,
+                                reason: str) -> dict[str, Any]:
+        return self._create_model_job(version, requested_by, "activate", reason)
+
+    def _create_model_job(self, version: str, requested_by: str, operation: str,
+                          reason: str | None) -> dict[str, Any]:
+        with self.lock:
+            if any(item["status"] not in {"completed", "failed"}
+                   for item in self.training_jobs.values()):
+                raise ValueError("A model training job is already active")
+            if operation == "train" and any(item["version"] == version
+                    and item.get("operation", "train") == "train"
+                    for item in self.training_jobs.values()):
+                raise ValueError("Model version already exists")
+            job_id, stamp = uuid4(), now()
+            item = {"training_job_id": job_id, "version": version,
+                    "requested_by": requested_by, "status": "queued",
+                    "operation": operation, "reason": reason, "previous_version": None,
+                    "stage": "waiting_for_worker", "progress": 0,
+                    "metrics": None, "error": None, "created_at": stamp,
+                    "updated_at": stamp}
+            self.training_jobs[job_id] = item
+            return deepcopy(item)
+
+    def get_training_job(self, training_job_id: UUID) -> dict[str, Any] | None:
+        with self.lock:
+            item = self.training_jobs.get(training_job_id)
+            return deepcopy(item) if item else None
+
+    def list_training_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.lock:
+            values = sorted(self.training_jobs.values(), key=lambda item: item["created_at"],
+                            reverse=True)
+            return deepcopy(values[:limit])
+
+    def claim_training_job(self) -> dict[str, Any] | None:
+        with self.lock:
+            item = next((value for value in self.training_jobs.values()
+                         if value["status"] == "queued" or (
+                             value["status"] == "processing"
+                             and value["updated_at"] < now() - timedelta(minutes=30))), None)
+            if item is None:
+                return None
+            item.update(status="processing", stage="starting_job", progress=5,
+                        updated_at=now())
+            return deepcopy(item)
+
+    def update_training_job(self, training_job_id: UUID, **changes: Any) -> None:
+        with self.lock:
+            self.training_jobs[training_job_id].update(changes, updated_at=now())
 
     def create_twin(self, request: TwinCreate) -> dict[str, Any]:
         twin_id, stamp = uuid4(), now()
@@ -289,8 +433,9 @@ class PostgresRepository:
             connection.execute(
                 """
                 INSERT INTO scale.feedback
-                  (id, analysis_id, segment_id, target_type, target_id, payload, visibility, observed_at)
-                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                  (id, analysis_id, segment_id, target_type, target_id, payload, visibility,
+                   observed_at, review_state, client_event_id, mission_id, observer_id)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     feedback_id,
@@ -300,9 +445,71 @@ class PostgresRepository:
                     json.dumps(feedback, default=str),
                     feedback["visibility"],
                     feedback["observed_at"],
+                    "pending",
+                    feedback.get("client_event_id"), feedback.get("mission_id"),
+                    feedback.get("observer_id"),
                 ),
             )
         return feedback_id
+
+    def find_feedback_by_client_event(self, client_event_id: UUID) -> dict[str, Any] | None:
+        with self.pool.connection() as connection:
+            row = connection.execute("""
+                SELECT id AS feedback_id, analysis_id, target_type, target_id, payload,
+                       review_state, client_event_id, mission_id, observer_id
+                FROM scale.feedback WHERE client_event_id=%s
+            """, (client_event_id,)).fetchone()
+        return {**row, **(row.get("payload") or {})} if row else None
+
+    def get_feedback(self, feedback_id: UUID) -> dict[str, Any] | None:
+        with self.pool.connection() as connection:
+            row = connection.execute("""
+                SELECT id AS feedback_id, analysis_id, target_type, target_id, payload,
+                       review_state, client_event_id, mission_id, observer_id
+                FROM scale.feedback WHERE id=%s
+            """, (feedback_id,)).fetchone()
+        return {**row, **(row.get("payload") or {})} if row else None
+
+    def list_target_feedback(self, analysis_id: UUID, target_type: str,
+                             target_id: str) -> list[dict[str, Any]]:
+        with self.pool.connection() as connection:
+            rows = connection.execute("""
+                SELECT id AS feedback_id, analysis_id, target_type, target_id, payload,
+                       review_state, reviewed_by, reviewed_at, created_at, adjudication_history
+                FROM scale.feedback
+                WHERE analysis_id=%s AND target_type=%s AND target_id=%s
+                ORDER BY created_at, id
+            """, (analysis_id, target_type, target_id)).fetchall()
+        return [{**row, **(row.get("payload") or {})} for row in rows]
+
+    def list_feedback(self, review_state: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self.pool.connection() as connection:
+            rows = connection.execute("""
+                SELECT id AS feedback_id, analysis_id, target_type, target_id, payload,
+                       review_state, reviewed_by, review_note, reviewed_at, created_at
+                FROM scale.feedback WHERE review_state=%s ORDER BY created_at LIMIT %s
+            """, (review_state, limit)).fetchall()
+        return [{**row, **(row.get("payload") or {})} for row in rows]
+
+    def review_feedback(self, feedback_id: UUID, decision: str, reviewer_id: str,
+                        note: str | None) -> dict[str, Any] | None:
+        state = "approved" if decision == "approve" else "rejected"
+        with self.pool.connection() as connection:
+            return connection.execute("""
+                UPDATE scale.feedback
+                SET review_state=%s, reviewed_by=%s, review_note=%s, reviewed_at=now(),
+                    payload=jsonb_set(payload, '{learning_sample,review_state}', to_jsonb(%s::text), true)
+                WHERE id=%s AND review_state='pending'
+                RETURNING id AS feedback_id, review_state, reviewed_by, reviewed_at
+            """, (state, reviewer_id, note, state, feedback_id)).fetchone()
+
+    def resolve_evidence_conflict(self, feedback_id: UUID, accept_new: bool,
+                                  reviewer_id: str, note: str) -> dict[str, Any] | None:
+        with self.pool.connection() as connection:
+            return connection.execute(
+                "SELECT * FROM scale.resolve_evidence_conflict(%s,%s,%s,%s)",
+                (feedback_id, accept_new, reviewer_id, note),
+            ).fetchone()
 
     def save_gps_trace(self, trace: dict[str, Any]) -> UUID:
         trace_id = uuid4()
@@ -318,12 +525,15 @@ class PostgresRepository:
                   trace["verification_state"]))
         return trace_id
 
-    def list_gps_traces(self, analysis_id: UUID, target_id: str) -> list[dict[str, Any]]:
+    def list_gps_traces(self, analysis_id: UUID, target_id: str,
+                        target_type: str | None = None) -> list[dict[str, Any]]:
         with self.pool.connection() as connection:
             return connection.execute("""
                 SELECT * FROM scale.gps_traces
-                WHERE analysis_id=%s AND target_id=%s AND revoked_at IS NULL ORDER BY created_at
-            """, (analysis_id, target_id)).fetchall()
+                WHERE analysis_id=%s AND target_id=%s
+                  AND (%s IS NULL OR target_type=%s)
+                  AND revoked_at IS NULL ORDER BY created_at
+            """, (analysis_id, target_id, target_type, target_type)).fetchall()
 
     def revoke_gps_trace(self, trace_id: UUID) -> dict[str, Any] | None:
         with self.pool.connection() as connection:
@@ -353,6 +563,71 @@ class PostgresRepository:
             rows = connection.execute("SELECT layer_name,payload FROM scale.analysis_layers WHERE analysis_id=%s",
                                       (analysis_id,)).fetchall()
         return {row["layer_name"]: row["payload"] for row in rows}
+
+    def create_training_job(self, version: str, requested_by: str) -> dict[str, Any]:
+        return self._create_model_job(version, requested_by, "train", None)
+
+    def create_model_activation(self, version: str, requested_by: str,
+                                reason: str) -> dict[str, Any]:
+        return self._create_model_job(version, requested_by, "activate", reason)
+
+    def _create_model_job(self, version: str, requested_by: str, operation: str,
+                          reason: str | None) -> dict[str, Any]:
+        job_id = uuid4()
+        try:
+            with self.pool.connection() as connection:
+                return connection.execute("""
+                    INSERT INTO scale.training_jobs(id,version,requested_by,operation,reason)
+                    VALUES (%s,%s,%s,%s,%s)
+                    RETURNING id AS training_job_id,version,requested_by,operation,reason,
+                              previous_version,status,stage,progress,created_at,updated_at,metrics,error
+                """, (job_id, version, requested_by, operation, reason)).fetchone()
+        except Exception as error:
+            if getattr(error, "sqlstate", "") == "23505":
+                raise ValueError("A model training job is already active or version exists") from error
+            raise
+
+    def get_training_job(self, training_job_id: UUID) -> dict[str, Any] | None:
+        with self.pool.connection() as connection:
+            return connection.execute("""
+                SELECT id AS training_job_id,version,requested_by,operation,reason,previous_version,
+                       status,stage,progress,
+                       created_at,updated_at,metrics,error
+                FROM scale.training_jobs WHERE id=%s
+            """, (training_job_id,)).fetchone()
+
+    def list_training_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.pool.connection() as connection:
+            return connection.execute("""
+                SELECT id AS training_job_id,version,requested_by,operation,reason,previous_version,
+                       status,stage,progress,
+                       created_at,updated_at,metrics,error
+                FROM scale.training_jobs ORDER BY created_at DESC LIMIT %s
+            """, (limit,)).fetchall()
+
+    def claim_training_job(self) -> dict[str, Any] | None:
+        with self.pool.connection() as connection:
+            row = connection.execute("SELECT * FROM scale.claim_training_job()").fetchone()
+        if row:
+            row["training_job_id"] = row.pop("id")
+        return row
+
+    def update_training_job(self, training_job_id: UUID, **changes: Any) -> None:
+        allowed = {"status", "stage", "progress", "metrics", "error", "previous_version"}
+        updates = {key: value for key, value in changes.items() if key in allowed}
+        assignments, values = [], []
+        for key, value in updates.items():
+            if key in {"metrics", "error"}:
+                assignments.append(f"{key} = %s::jsonb")
+                values.append(json.dumps(value) if value is not None else None)
+            else:
+                assignments.append(f"{key} = %s")
+                values.append(value)
+        assignments.append("updated_at = now()")
+        values.append(training_job_id)
+        with self.pool.connection() as connection:
+            connection.execute(
+                f"UPDATE scale.training_jobs SET {', '.join(assignments)} WHERE id = %s", values)
 
     def create_twin(self, request: TwinCreate) -> dict[str, Any]:
         twin_id = uuid4()
@@ -614,10 +889,88 @@ class PostgrestRepository:
                 "payload": feedback,
                 "visibility": feedback["visibility"],
                 "observed_at": feedback["observed_at"],
+                "review_state": "pending",
+                "client_event_id": feedback.get("client_event_id"),
+                "mission_id": feedback.get("mission_id"),
+                "observer_id": feedback.get("observer_id"),
             },
         )
         response.raise_for_status()
         return feedback_id
+
+    def find_feedback_by_client_event(self, client_event_id: UUID) -> dict[str, Any] | None:
+        rows = self._request_with_retry(
+            "GET", f"{self.base_url}/feedback", headers=self._headers(),
+            params={"client_event_id": f"eq.{client_event_id}", "limit": "1"},
+        ).json()
+        if not rows:
+            return None
+        row = rows[0]
+        return {**row, **(row.get("payload") or {}), "feedback_id": row.get("id")}
+
+    def get_feedback(self, feedback_id: UUID) -> dict[str, Any] | None:
+        rows = self._request_with_retry(
+            "GET", f"{self.base_url}/feedback", headers=self._headers(),
+            params={"id": f"eq.{feedback_id}", "limit": "1"},
+        ).json()
+        if not rows:
+            return None
+        row = rows[0]
+        return {**row, **(row.get("payload") or {}), "feedback_id": row.get("id")}
+
+    def list_target_feedback(self, analysis_id: UUID, target_type: str,
+                             target_id: str) -> list[dict[str, Any]]:
+        rows = self._request_with_retry(
+            "GET", f"{self.base_url}/feedback", headers=self._headers(),
+            params={"analysis_id": f"eq.{analysis_id}", "target_type": f"eq.{target_type}",
+                    "target_id": f"eq.{target_id}", "order": "created_at.asc,id.asc"},
+        ).json()
+        return [{**row, **(row.get("payload") or {}), "feedback_id": row.get("id")}
+                for row in rows]
+
+    def list_feedback(self, review_state: str, limit: int = 100) -> list[dict[str, Any]]:
+        response = self._request_with_retry(
+            "GET", f"{self.base_url}/feedback", headers=self._headers(),
+            params={"review_state": f"eq.{review_state}", "order": "created_at.asc",
+                    "limit": str(limit)},
+        )
+        return [{**row, **(row.get("payload") or {}), "feedback_id": row.get("id")}
+                for row in response.json()]
+
+    def review_feedback(self, feedback_id: UUID, decision: str, reviewer_id: str,
+                        note: str | None) -> dict[str, Any] | None:
+        current = self._request_with_retry(
+            "GET", f"{self.base_url}/feedback", headers=self._headers(),
+            params={"id": f"eq.{feedback_id}", "review_state": "eq.pending", "limit": "1"},
+        ).json()
+        if not current:
+            return None
+        state = "approved" if decision == "approve" else "rejected"
+        payload = current[0].get("payload") or {}
+        if payload.get("learning_sample"):
+            payload["learning_sample"]["review_state"] = state
+        response = self.client.patch(
+            f"{self.base_url}/feedback", headers=self._headers("return=representation"),
+            params={"id": f"eq.{feedback_id}", "review_state": "eq.pending"},
+            json={"review_state": state, "reviewed_by": reviewer_id, "review_note": note,
+                  "reviewed_at": now().isoformat(), "payload": payload},
+        )
+        response.raise_for_status()
+        rows = response.json()
+        return rows[0] if rows else None
+
+    def resolve_evidence_conflict(self, feedback_id: UUID, accept_new: bool,
+                                  reviewer_id: str, note: str) -> dict[str, Any] | None:
+        response = self.client.post(
+            f"{self.base_url}/rpc/resolve_evidence_conflict", headers=self._headers(),
+            json={"p_feedback_id": str(feedback_id), "p_accept_new": accept_new,
+                  "p_reviewer_id": reviewer_id, "p_note": note},
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if isinstance(rows, list):
+            return rows[0] if rows else None
+        return rows or None
 
     def save_gps_trace(self, trace: dict[str, Any]) -> UUID:
         trace_id = uuid4()
@@ -629,12 +982,16 @@ class PostgrestRepository:
         response.raise_for_status()
         return trace_id
 
-    def list_gps_traces(self, analysis_id: UUID, target_id: str) -> list[dict[str, Any]]:
+    def list_gps_traces(self, analysis_id: UUID, target_id: str,
+                        target_type: str | None = None) -> list[dict[str, Any]]:
+        params = {"analysis_id": f"eq.{analysis_id}", "target_id": f"eq.{target_id}",
+                  "revoked_at": "is.null", "order": "created_at.asc"}
+        if target_type is not None:
+            params["target_type"] = f"eq.{target_type}"
         response = self._request_with_retry(
             "GET",
             f"{self.base_url}/gps_traces", headers=self._headers(),
-            params={"analysis_id": f"eq.{analysis_id}", "target_id": f"eq.{target_id}",
-                    "revoked_at": "is.null", "order": "created_at.asc"},
+            params=params,
         )
         return response.json()
 
@@ -677,6 +1034,61 @@ class PostgrestRepository:
             params={"analysis_id": f"eq.{analysis_id}", "select": "layer_name,payload"},
         )
         return {row["layer_name"]: row["payload"] for row in response.json()}
+
+    @staticmethod
+    def _normalize_training_job(row: dict[str, Any]) -> dict[str, Any]:
+        item = dict(row)
+        item["training_job_id"] = item.pop("id")
+        return item
+
+    def create_training_job(self, version: str, requested_by: str) -> dict[str, Any]:
+        return self._create_model_job(version, requested_by, "train", None)
+
+    def create_model_activation(self, version: str, requested_by: str,
+                                reason: str) -> dict[str, Any]:
+        return self._create_model_job(version, requested_by, "activate", reason)
+
+    def _create_model_job(self, version: str, requested_by: str, operation: str,
+                          reason: str | None) -> dict[str, Any]:
+        response = self.client.post(
+            f"{self.base_url}/training_jobs",
+            headers=self._headers("return=representation"),
+            json={"id": str(uuid4()), "version": version, "requested_by": requested_by,
+                  "operation": operation, "reason": reason},
+        )
+        if response.status_code == 409:
+            raise ValueError("A model training job is already active or version exists")
+        response.raise_for_status()
+        return self._normalize_training_job(response.json()[0])
+
+    def get_training_job(self, training_job_id: UUID) -> dict[str, Any] | None:
+        rows = self._request_with_retry(
+            "GET", f"{self.base_url}/training_jobs", headers=self._headers(),
+            params={"id": f"eq.{training_job_id}", "limit": "1"},
+        ).json()
+        return self._normalize_training_job(rows[0]) if rows else None
+
+    def list_training_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._request_with_retry(
+            "GET", f"{self.base_url}/training_jobs", headers=self._headers(),
+            params={"order": "created_at.desc", "limit": str(limit)},
+        ).json()
+        return [self._normalize_training_job(row) for row in rows]
+
+    def claim_training_job(self) -> dict[str, Any] | None:
+        response = self.client.post(
+            f"{self.base_url}/rpc/claim_training_job", headers=self._headers(), json={})
+        response.raise_for_status()
+        rows = response.json()
+        return self._normalize_training_job(rows[0]) if rows else None
+
+    def update_training_job(self, training_job_id: UUID, **changes: Any) -> None:
+        allowed = {"status", "stage", "progress", "metrics", "error", "previous_version"}
+        payload = {key: value for key, value in changes.items() if key in allowed}
+        payload["updated_at"] = now().isoformat()
+        self._request_with_retry(
+            "PATCH", f"{self.base_url}/training_jobs", headers=self._headers(),
+            params={"id": f"eq.{training_job_id}"}, json=payload)
 
     def create_twin(self, request: TwinCreate) -> dict[str, Any]:
         twin_id = uuid4()
