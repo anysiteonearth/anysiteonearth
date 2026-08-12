@@ -121,7 +121,13 @@ class FeedbackCreate(BaseModel):
     exists: bool | None = None
     surface_class: str | None = None
     passable_by: list[Activity] = Field(default_factory=list)
+    not_passable_by: list[Activity] = Field(default_factory=list)
     obstacle: str | None = Field(default=None, max_length=500)
+    correction_geometry: dict[str, Any] | None = None
+    note: str | None = Field(default=None, max_length=1000)
+    evidence_urls: list[str] = Field(default_factory=list, max_length=8)
+    field_location: dict[str, Any] | None = None
+    location_accuracy_m: float | None = Field(default=None, ge=0, le=10_000)
     observed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     gps_trace_summary: dict[str, Any] | None = None
     visibility: Literal["private", "public"] = "private"
@@ -132,7 +138,41 @@ class FeedbackCreate(BaseModel):
             raise ValueError("target_id or segment_id is required")
         if self.target_id is None:
             self.target_id = self.segment_id
+        if set(self.passable_by) & set(self.not_passable_by):
+            raise ValueError("an activity cannot be both passable and not passable")
+        if self.field_location is not None:
+            if self.field_location.get("type") != "Point":
+                raise ValueError("field_location must be a GeoJSON Point")
+            coordinates = self.field_location.get("coordinates") or []
+            if len(coordinates) < 2 or not (-180 <= float(coordinates[0]) <= 180) or not (
+                -90 <= float(coordinates[1]) <= 90
+            ):
+                raise ValueError("field_location coordinates are invalid")
+        if self.correction_geometry is not None:
+            if self.correction_geometry.get("type") != "LineString":
+                raise ValueError("correction_geometry must be a GeoJSON LineString")
+            coordinates = self.correction_geometry.get("coordinates") or []
+            if not 2 <= len(coordinates) <= 20_000:
+                raise ValueError("corrected geometry must contain 2 to 20,000 points")
+            if any(not isinstance(point, list) or len(point) < 2 for point in coordinates):
+                raise ValueError("corrected geometry coordinates are invalid")
         return self
+
+
+class FieldMissionImport(BaseModel):
+    type: Literal["FeatureCollection"]
+    features: list[dict[str, Any]] = Field(min_length=1, max_length=250)
+    metadata: dict[str, Any]
+
+
+class FieldMissionImportResult(BaseModel):
+    analysis_id: UUID
+    mission_id: UUID
+    accepted_count: int
+    duplicate_count: int
+    skipped_count: int
+    failed_count: int
+    results: list[dict[str, Any]]
 
 
 class GpsTraceCreate(BaseModel):
@@ -166,6 +206,62 @@ class GpsTraceAccepted(BaseModel):
 class FeedbackAccepted(BaseModel):
     feedback_id: UUID
     visibility: Literal["private", "public"]
+    target_id: str
+    revision: int
+    verification_state: str
+    learning_state: Literal["pending_independent_review", "not_eligible"]
+    evidence_review_state: Literal["pending_independent_review"] = "pending_independent_review"
+
+
+class LearningReviewCreate(BaseModel):
+    decision: Literal["approve", "reject"]
+    reviewer_id: str = Field(min_length=2, max_length=200)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class LearningReviewAccepted(BaseModel):
+    feedback_id: UUID
+    review_state: Literal["approved", "rejected"]
+    reviewed_by: str
+
+
+class TrainingJobCreate(BaseModel):
+    version: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$")
+    requested_by: str = Field(min_length=2, max_length=200)
+
+
+class ModelActivationCreate(BaseModel):
+    requested_by: str = Field(min_length=2, max_length=200)
+    reason: str = Field(min_length=3, max_length=1000)
+
+
+class TrainingJobView(BaseModel):
+    training_job_id: UUID
+    version: str
+    requested_by: str
+    operation: Literal["train", "activate"] = "train"
+    reason: str | None = None
+    previous_version: str | None = None
+    status: AnalysisStatus
+    stage: str
+    progress: int = Field(ge=0, le=100)
+    created_at: datetime
+    updated_at: datetime
+    metrics: dict[str, Any] | None = None
+    error: ErrorBody | None = None
+
+
+class EvidenceConflictResolutionCreate(BaseModel):
+    decision: Literal["keep_canonical", "accept_new"]
+    reviewer_id: str = Field(min_length=2, max_length=200)
+    note: str = Field(min_length=3, max_length=1000)
+
+
+class EvidenceConflictResolutionAccepted(BaseModel):
+    feedback_id: UUID
+    resolution: Literal["kept_canonical", "accepted_new"]
+    review_state: Literal["approved", "rejected"]
+    reviewed_by: str
 
 
 class ModelInfo(BaseModel):
