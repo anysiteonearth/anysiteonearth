@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from .config import Settings
 from .inference import TerrainFeatures, infer_segment
+from .model_runtime import LearnedRoadModel
 from .discovery import WorldCoverSource, attach_candidate_context, generate_routes
 from .schemas import AnalysisCreate, BBox
 from .sources import (
@@ -44,11 +45,13 @@ class ScalePipeline:
             settings.weather_cache_ttl_hours)
         self.dem = CopernicusDemSource(settings.stac_url)
         self.worldcover = WorldCoverSource(settings.stac_url)
+        self.learned_model = LearnedRoadModel(settings.learned_model_dir)
         self.cache_dir = settings.cache_dir / "results"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def cache_path(self, request: AnalysisCreate) -> Path:
-        payload = self.processing_version + request.model_dump_json(exclude={"model_version"})
+        self.learned_model.refresh()
+        payload = self.processing_version + self.learned_model.version + request.model_dump_json()
         digest = hashlib.sha256(payload.encode()).hexdigest()
         return self.cache_dir / f"{digest}.json"
 
@@ -221,6 +224,12 @@ class ScalePipeline:
             )
             for segment in segments
         ]
+        if self.learned_model.active:
+            progress("applying_reviewed_learning_model", 84)
+            features = [self.learned_model.apply(feature) for feature in features]
+        elif self.learned_model.load_error:
+            warnings.append({"code": "LEARNED_MODEL_UNAVAILABLE",
+                             "message": self.learned_model.load_error, "retryable": False})
         routes = generate_routes(request, features, candidates, context_features)
         if not routes:
             warnings.append({"code": "ROUTES_EMPTY", "message":
@@ -232,7 +241,7 @@ class ScalePipeline:
             "features": features,
             "metadata": {
                 "generated_at": datetime.now(timezone.utc).isoformat(),
-                "model_version": "scale_v1.2",
+                "model_version": self.learned_model.version if self.learned_model.active else "scale_v1.2",
                 "processing_version": self.processing_version,
                 "crs": "EPSG:4326",
                 "analysis_scale_m": 10,
