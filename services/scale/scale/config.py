@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     scene_generation_base_url: str = ""
     scene_generation_api_key: str = ""
     scene_generation_model: str = ""
+    learning_review_token: str = ""
+    learned_model_dir: Path | None = None
+    learning_model_registry: Path = Path("/var/cache/scale/models")
 
     @property
     def allowed_origins(self) -> list[str]:
