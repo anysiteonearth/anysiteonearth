@@ -40,6 +40,11 @@ spec:
             - name: SCALE_POSTGREST_JWT_SECRET
               valueFrom:
                 secretKeyRef: {name: anysite-db-credentials, key: PGRST_JWT_SECRET}
+            - name: SCALE_LEARNING_REVIEW_TOKEN
+              valueFrom:
+                secretKeyRef: {name: anysite-db-credentials, key: SCALE_LEARNING_REVIEW_TOKEN, optional: true}
+            - {name: SCALE_LEARNED_MODEL_DIR, value: "/var/cache/scale/models/current"}
+            - {name: SCALE_LEARNING_MODEL_REGISTRY, value: "/var/cache/scale/models"}
             - {name: SCALE_EMBEDDED_WORKER, value: "false"}
             - {name: SCALE_SCENE_ASSET_DIR, value: "/var/cache/scale/scenes"}
             - {name: SCALE_SCENE_GPU_ENABLED, value: "false"}
@@ -88,6 +93,8 @@ spec:
             - name: SCALE_POSTGREST_JWT_SECRET
               valueFrom:
                 secretKeyRef: {name: anysite-db-credentials, key: PGRST_JWT_SECRET}
+            - {name: SCALE_LEARNED_MODEL_DIR, value: "/var/cache/scale/models/current"}
+            - {name: SCALE_LEARNING_MODEL_REGISTRY, value: "/var/cache/scale/models"}
             - {name: SCALE_SCENE_ASSET_DIR, value: "/var/cache/scale/scenes"}
             - {name: SCALE_SCENE_GPU_ENABLED, value: "false"}
             - {name: SCALE_SENTINEL1_COLLECTION, value: "sentinel-1-rtc"}
