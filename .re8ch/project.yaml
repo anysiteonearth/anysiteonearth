@@ -1,0 +1,22 @@
+apiVersion: governance.re8ch.com/v1alpha1
+kind: ProjectBinding
+metadata:
+  name: anysiteonearth
+spec:
+  parent:
+    catalog: anysiteonearth
+    repository: git@gitlab.com:reachievellc/service-backend.git
+    catalogPath: catalogs/anysiteonearth/modules/anysiteonearth
+    submodulePath: catalogs/anysiteonearth/modules/anysiteonearth/source
+  identity:
+    maintainerAddress: anysiteonearth-maintain@phonaid.com
+    accountClass: project-maintainer
+    googleWorkspacePolicy: eligible
+  workspace:
+    name: anysiteonearth-maintain
+    oneActivePerAccount: true
+    branchPrefix: workspace/anysiteonearth-maintain/
+  contract:
+    transport: branch-pull-request
+    completion: pull-request-closed
+    evidenceAuthority: kubernetes
