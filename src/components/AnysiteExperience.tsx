@@ -27,6 +27,8 @@ const InteractiveEarthGlobe = dynamic(() => import('@/components/InteractiveEart
   ),
 });
 
+const MapSelector = dynamic(() => import('@/components/MapSelector'), { ssr: false });
+
 const Scene3DViewer = dynamic(() => import('@/components/Scene3DViewer'), {
   ssr: false,
   loading: () => (
@@ -60,8 +62,7 @@ function buildBounds(center: Coordinates, radiusKm = 1): Region {
   };
 }
 
-function buildSatelliteData(coords: Coordinates): SatelliteImageData {
-  const bounds = buildBounds(coords, 1);
+function buildSatelliteData(bounds: Region): SatelliteImageData {
   const bbox = [bounds.west, bounds.south, bounds.east, bounds.north].join(',');
 
   return {
@@ -76,6 +77,8 @@ function buildSatelliteData(coords: Coordinates): SatelliteImageData {
 
 export default function AnysiteExperience({ productName, standalone = false }: AnysiteExperienceProps) {
   const [coordinates, setCoordinates] = useState<Coordinates | null>(null);
+  const [region, setRegion] = useState<Region | null>(null);
+  const [mapMode, setMapMode] = useState<'point' | 'region' | null>(null);
   const [targetCoordinates, setTargetCoordinates] = useState<Coordinates | null>(null);
   const [focusCoordinates, setFocusCoordinates] = useState<Coordinates | null>(null);
   const [focusKey, setFocusKey] = useState(0);
@@ -99,21 +102,28 @@ export default function AnysiteExperience({ productName, standalone = false }: A
     setTargetCoordinates(next);
   }, []);
 
-  const selectCurrentTarget = useCallback(() => {
+  const commitSelection = (coords: Coordinates | null, bounds: Region | null) => {
+    setCoordinates(coords);
+    setRegion(bounds);
+    setFocusCoordinates(coords);
+    setFocusKey((value) => value + 1);
+    setSatelliteData(null);
+    setSceneData(null);
+  };
+
+  const selectCurrentTarget = () => {
     if (!targetCoordinates) {
       setStatus('Aim the reticle at Earth first, then select the point.');
       return;
     }
 
-    setCoordinates(targetCoordinates);
-    setFocusCoordinates(targetCoordinates);
-    setSatelliteData(null);
-    setSceneData(null);
-    setFocusKey((value) => value + 1);
+    setMapMode(null);
+    commitSelection(targetCoordinates, null);
     setStatus('Point selected. Generate imagery or start manual 3D modeling when ready.');
-  }, [targetCoordinates]);
+  };
 
   const loadSample = (coords: Coordinates) => {
+    setMapMode(null);
     setTargetCoordinates(coords);
     setFocusCoordinates(coords);
     setFocusKey((value) => value + 1);
@@ -130,7 +140,7 @@ export default function AnysiteExperience({ productName, standalone = false }: A
       return;
     }
 
-    setSatelliteData(buildSatelliteData(coordinates));
+    setSatelliteData(buildSatelliteData(region ?? buildBounds(coordinates)));
     setStatus('Satellite preview generated. 3D modeling is still manual and has not started.');
   };
 
@@ -172,7 +182,13 @@ export default function AnysiteExperience({ productName, standalone = false }: A
             <button
               type="button"
               className="experience-panel-toggle"
-              onClick={() => setPanelCollapsed((value) => !value)}
+              onClick={() => {
+                if (mapMode) {
+                  setMapMode(null);
+                  setStatus('Map closed. Aim with the globe reticle.');
+                }
+                setPanelCollapsed((value) => !value);
+              }}
               aria-label={panelCollapsed ? 'Expand controls' : 'Collapse controls'}
             >
               {panelCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
@@ -213,7 +229,7 @@ export default function AnysiteExperience({ productName, standalone = false }: A
                   <strong>{targetLabel}</strong>
                 </section>
                 <section className="experience-readout" aria-label="Selected coordinate">
-                  <span>Selected coordinate</span>
+                  <span>{region ? 'Selected region center' : 'Selected coordinate'}</span>
                   <strong>{coordLabel}</strong>
                 </section>
               </div>
@@ -222,6 +238,42 @@ export default function AnysiteExperience({ productName, standalone = false }: A
                 <Crosshair size={16} />
                 <span>Select this point</span>
               </button>
+
+              <div className="experience-samples" aria-label="Map selection">
+                {(['point', 'region'] as const).map((mode) => (
+                  <button type="button" key={mode} aria-pressed={mapMode === mode} onClick={() => {
+                    const next = mapMode === mode ? null : mode;
+                    setMapMode(next);
+                    setStatus(next === 'region' ? 'Choose two opposite corners on the map.' : next ? 'Choose a point on the map.' : 'Map closed. Aim with the globe reticle.');
+                  }}>
+                    {mode === 'point' ? 'Map point' : 'Map box'}
+                  </button>
+                ))}
+                <button type="button" disabled={!coordinates && !mapMode} onClick={() => {
+                  setMapMode(null);
+                  commitSelection(null, null);
+                  setStatus('Selection cleared. Choose a new point or region.');
+                }}>Clear selection</button>
+              </div>
+              {mapMode && (
+                <div style={{ height: 240 }}>
+                  <MapSelector
+                    initialCenter={coordinates ?? targetCoordinates}
+                    selectionMode={mapMode}
+                    selectedCoordinates={coordinates}
+                    selectedRegion={region}
+                    onStatus={setStatus}
+                    onCoordinateSelect={(coords) => {
+                      commitSelection(coords, null);
+                      setStatus('Map point selected.');
+                    }}
+                    onRegionSelect={(bounds, center) => {
+                      commitSelection(center, bounds);
+                      setStatus('Region selected. Imagery uses the box; Studio opens at its center.');
+                    }}
+                  />
+                </div>
+              )}
 
               <div className="experience-actions">
                 <button type="button" onClick={generateImagery} disabled={!coordinates}>
