@@ -215,4 +215,25 @@ npm run dev      # http://localhost:3000
   credentials, deleting customer-facing DNS.
 - Safety comes from CI and pre-release verification: attach test or
   validation evidence to every change.
+
+## RE8CH AI tool publication
+
+- Public domain/path routing reaches independently owned services. PG Identity
+  authenticates callers; the existing PostgreSQL Catalog owns service/tool
+  registration, immutable revisions, audiences, bindings and discovery.
+- Resolve missing tools through their owning service and Catalog publication.
+  Do not add, publish or restore shared tenant-api/tenant-mcp, or start the same
+  huge binary under a new name, to fix discovery or onboard another tool.
+- Existing native/static adapters are migration debt. Preserve tool names,
+  authorization and availability while moving their navigation/publication into
+  the same database model. Protected management tools require a protected
+  registration path; ordinary tenant submission must not publish or override
+  them. Names such as platform_*, identity or OAuth do not justify permanent
+  shared-process exceptions. Do not create a second active Catalog authority.
+- A registered row or opaque binding format is not proof of callable authority.
+  Verify the exact endpoint, active revision/audience, Ready binding and real
+  caller delegation before invoking. Missing resolvers fail closed.
+- Cutover includes route, metadata/callback, writer and accepted-state handoff.
+  Prove real-consumer calls, denial and reconnection; keep independent-service
+  failure isolated. A Ready Pod, HTTP 200 or passing CI does not complete it.
 <!-- re8ch:agent-operating-rules:end -->
