@@ -7,6 +7,36 @@ import {
 } from '@/lib/scaleClient';
 import { Region, ScaleSeason, SiteSceneManifest, SiteSceneObject, SiteSceneOperation } from '@/types';
 
+type SceneSource = SiteSceneManifest['sources'][number];
+
+const SOURCE_STATES: Record<string, string> = {
+  observed: '观测', partially_observed: '部分观测', observed_satellite: '卫星观测',
+  no_records: '此范围没有建筑记录，不代表现场没有建筑', unavailable: '来源不可用，已留空',
+  inferred: '推断', simulated_visualization: '推断',
+};
+
+const HEIGHT_SOURCES: Record<string, string> = {
+  osm_height: '标注高度', osm_levels: '按标注层数估算', assumed_default: '无标注，按 6 m 假定',
+};
+
+function sourceDetails(source: SceneSource): string[] {
+  const details = [SOURCE_STATES[source.state] ?? source.state];
+  if (source.shown_count) details.push(`${source.shown_count} / ${source.mapped_count} 栋`);
+  if (source.observed_fraction !== undefined && source.observed_fraction < 1) {
+    details.push(`有效采样 ${Math.floor(source.observed_fraction * 100)}%`);
+  }
+  if (source.native_resolution_m) details.push(`原始分辨率约 ${source.native_resolution_m} m`);
+  if (source.display_resolution_m) details.push(`显示约 ${source.display_resolution_m} m 一格`);
+  if (source.captured_at !== undefined && source.state !== 'unavailable' && source.state !== 'no_records') {
+    details.push(`采集时间：${source.captured_at ?? '未知'}`);
+  }
+  return details;
+}
+
+function objectLabel(object: SiteSceneObject): string {
+  return `${object.kind === 'building' ? '建筑' : '植被'} ${object.id.split(/[:/]/).slice(object.id.includes(':osm:') ? 3 : 1).join('/')}`;
+}
+
 const DEFAULT_CENTER = { lat: 27.596, lng: 111.826 };
 
 function oneKilometreBounds(lat: number, lng: number): Region {
@@ -72,6 +102,9 @@ export default function SiteSceneStudio() {
 
   const selected = useMemo(() => manifest?.objects.find((item) => item.id === selectedId) ?? null,
     [manifest, selectedId]);
+  const inferred = useMemo(() => manifest?.objects.filter((item) => item.provenance.state === 'inferred') ?? [],
+    [manifest]);
+  const inferredVisible = inferred.some((item) => item.visible);
   const gaussianUrl = manifest ? siteSceneAssetUrl(manifest.gaussian.asset, viewToken) : '';
   const viewerUrl = gaussianUrl
     ? `/splat-viewer/index.html?content=${encodeURIComponent(gaussianUrl)}&lang=zh-CN&budget=3&nofx`
@@ -118,16 +151,20 @@ export default function SiteSceneStudio() {
     }]);
   };
 
-  const save = async () => {
-    if (!manifest || !pending.length || !editToken) return;
+  const save = async (operations = pending) => {
+    if (!manifest || !operations.length || !editToken) return;
     setBusy(true); setError('');
     try {
-      const result = await saveSiteSceneRevision(sceneId, editToken, manifest.revision, pending);
+      const result = await saveSiteSceneRevision(sceneId, editToken, manifest.revision, operations);
       setManifest(result.manifest); setPending([]); setStage(`revision ${result.revision} 已保存`);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : '保存失败');
     } finally { setBusy(false); }
   };
+
+  const toggleInferred = () => save([...pending, {
+    type: 'set_visibility', target_ids: inferred.map((item) => item.id), payload: { visible: !inferredVisible },
+  }]);
 
   const share = async () => {
     await navigator.clipboard.writeText(`${window.location.origin}/studio?scene=${sceneId}&view=${viewToken}`);
@@ -147,11 +184,11 @@ export default function SiteSceneStudio() {
   return <main className="studio-shell">
     <header className="studio-header">
       <div><span className="scale-kicker">GENERATIVE GEOGRAPHIC WORLD · 3DGS</span>
-        <h1>推测型地表编辑器</h1><p>{stage}</p></div>
+        <h1>现场场景编辑器</h1><p>{stage}</p></div>
       <div className="studio-actions">
         {manifest && <><button onClick={share}><Share2 size={15} />分享</button>
           <button onClick={exportPng}><Download size={15} />PNG</button>
-          <button className="is-primary" disabled={!pending.length || busy || !editToken} onClick={save}>
+          <button className="is-primary" disabled={!pending.length || busy || !editToken} onClick={() => save()}>
             {busy ? <Loader2 className="is-spinning" size={15} /> : <Save size={15} />}
             保存{pending.length ? ` (${pending.length})` : ''}</button></>}
       </div>
@@ -159,7 +196,7 @@ export default function SiteSceneStudio() {
 
     {!sceneId && <section className="studio-launch">
       <Sparkles size={30} /><h2>生成第一个 Gaussian 世界</h2>
-      <p>真实 DEM 固定地形骨架，卫星影像与中国南方乡村先验补全建筑和植被。</p>
+      <p>地形来自约 30 m 高程，建筑来自 OpenStreetMap。没有数据的地方留空，推断内容默认关闭。</p>
       <div className="studio-fields"><label>纬度<input type="number" step="0.0001" value={lat}
         onChange={(event) => setLat(Number(event.target.value))} /></label>
         <label>经度<input type="number" step="0.0001" value={lng}
@@ -178,16 +215,20 @@ export default function SiteSceneStudio() {
       <aside className="studio-tree"><div className="studio-pane-title"><BoxSelect size={15} />场景对象</div>
         <button className={!selectedId ? 'is-active' : ''} onClick={() => setSelectedId('')}>全部 Gaussian
           <small>{manifest.gaussian.count.toLocaleString()}</small></button>
+        {inferred.length > 0 && <button aria-pressed={inferredVisible} disabled={busy || !editToken}
+          onClick={toggleInferred}><span>推断图层</span>
+          <small className="truth-inferred">{inferredVisible ? '已显示' : '已关闭'}</small></button>}
         {manifest.objects.map((object) => <button key={object.id}
           className={selectedId === object.id ? 'is-active' : ''} onClick={() => setSelectedId(object.id)}>
-          <span>{object.kind === 'building' ? '建筑' : '植被'} {object.id.split(':')[1]}</span>
+          <span>{objectLabel(object)}</span>
           <small className={`truth-${object.provenance.state}`}>{object.provenance.state}</small></button>)}
       </aside>
       <div className="studio-viewport"><iframe ref={viewerRef} key={gaussianUrl} src={viewerUrl}
         title="3D Gaussian scene" allow="fullscreen; xr-spatial-tracking" />
-        <span className="studio-watermark">推测型场景 · 非测绘真值 · revision {manifest.revision}</span></div>
+        <span className="studio-watermark">{inferredVisible ? '含推断内容' : '仅显示观测来源'} · 非测绘真值 · revision {manifest.revision}</span></div>
       <aside className="studio-inspector"><div className="studio-pane-title">属性与来源</div>
-        {selected ? <><h2>{selected.id}</h2><p>{selected.provenance.geometry} · 置信度 {Math.round(selected.provenance.confidence * 100)}%</p>
+        {selected ? <><h2>{selected.id}</h2><p>{selected.provenance.geometry} · 置信度 {Math.round(selected.provenance.confidence * 100)}%
+            {selected.height_m !== undefined && <><br />高 {selected.height_m} m（{HEIGHT_SOURCES[selected.provenance.height ?? ''] ?? '来源未知'}）</>}</p>
           <div className="studio-vector"><label>X<input type="number" value={selected.transform.position[0]}
             onChange={(event) => queueObjectChange(selected, { position: [Number(event.target.value), selected.transform.position[1], selected.transform.position[2]] })} /></label>
             <label>Y<input type="number" value={selected.transform.position[1]}
@@ -206,7 +247,8 @@ export default function SiteSceneStudio() {
             <Sparkles size={15} />AI 局部重绘{!manifest.capabilities.ai_gaussian_edit && '（需 GPU）'}</button></>
           : <><h2>SiteScene {manifest.version}</h2><dl><div><dt>范围</dt><dd>{Math.round(manifest.extent_m.width)}×{Math.round(manifest.extent_m.height)} m</dd></div>
             <div><dt>主表示</dt><dd>{manifest.gaussian.format}</dd></div><div><dt>原型</dt><dd>{manifest.archetype}</dd></div></dl>
-            <h3>数据来源</h3>{manifest.sources.map((source) => <p key={source.name}><strong>{source.name}</strong><br />{source.state}</p>)}</>}
+            <h3>数据来源</h3>{manifest.sources.map((source) => <p key={source.name}><strong>{source.name}</strong>
+              {sourceDetails(source).map((detail) => <span key={detail}><br />{detail}</span>)}</p>)}</>}
       </aside>
     </section>}
     {error && <div className="studio-error">{error}</div>}
