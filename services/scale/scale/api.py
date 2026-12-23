@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
+import gzip
 import logging
 import json
+import re
 from threading import Event, Thread
 from typing import Any
 from uuid import UUID
@@ -85,7 +87,7 @@ async def lifespan(_: FastAPI):
 
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Anysite Scale", version="1.5.0", lifespan=lifespan)
+app = FastAPI(title="Anysite Scale", version="1.5.1", lifespan=lifespan)
 app.add_middleware(StripPublicPrefixMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -152,7 +154,7 @@ async def upstream_storage_error_handler(_: Request, error: httpx.HTTPError) -> 
 
 @app.get("/healthz")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.5.0"}
+    return {"status": "ok", "version": "1.5.1"}
 
 
 @app.get("/readyz")
@@ -311,8 +313,9 @@ def create_scene_capture(scene_id: UUID, request: SceneCaptureCreate,
 
 
 @app.get("/v1/scenes/{scene_id}/assets/{asset_name}")
-def get_scene_asset(scene_id: UUID, asset_name: str, view_token: str = Query(min_length=16),
-                    storage: Repository = Depends(get_repository)) -> FileResponse:
+def get_scene_asset(scene_id: UUID, asset_name: str, request: Request,
+                    view_token: str = Query(min_length=16),
+                    storage: Repository = Depends(get_repository)) -> Response:
     require_scene(scene_id, storage)
     require_scene_token(scene_id, view_token, storage)
     allowed = asset_name in {"scene.json", "scene.ply"} or (
@@ -326,8 +329,21 @@ def get_scene_asset(scene_id: UUID, asset_name: str, view_token: str = Query(min
         raise HTTPException(404, detail={"code": "SCENE_ASSET_NOT_FOUND",
             "message": "Scene asset is not available", "retryable": False, "details": {}})
     media_type = "application/json" if asset_name.endswith(".json") else "application/octet-stream"
+    # A standard scene shrinks to about a sixth of its size.
+    if accepts_gzip(request.headers.get("accept-encoding", "")):
+        return Response(gzip.compress(path.read_bytes(), compresslevel=6), media_type=media_type,
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding",
+                                 "Content-Disposition": f'inline; filename="{asset_name}"'})
     return FileResponse(path, media_type=media_type, filename=asset_name,
-                        content_disposition_type="inline")
+                        content_disposition_type="inline", headers={"Vary": "Accept-Encoding"})
+
+
+def accepts_gzip(header: str) -> bool:
+    for item in header.lower().split(","):
+        name, *params = (part.strip() for part in item.split(";"))
+        if name == "gzip":
+            return not any(re.fullmatch(r"q=0(\.0*)?", param) for param in params)
+    return False
 
 
 @app.post("/v1/twins", response_model=TwinAccepted, status_code=202)
