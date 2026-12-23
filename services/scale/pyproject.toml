@@ -1,6 +1,6 @@
 [project]
 name = "anysite-scale"
-version = "1.5.1"
+version = "1.6.0"
 description = "Scale v1 multi-scale geospatial inference service"
 requires-python = ">=3.11"
 dependencies = [
@@ -17,6 +17,7 @@ dependencies = [
   "planetary-computer>=1.0,<2",
   "networkx>=3.3,<4",
   "pillow>=11,<13",
+  "pyarrow>=18,<28",
 ]
 
 [project.optional-dependencies]

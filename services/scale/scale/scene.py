@@ -16,8 +16,10 @@ from PIL import Image
 from shapely.geometry import Point
 from shapely.strtree import STRtree
 
-from .buildings import Building, BuildingSet, OsmBuildingSource, footprint_samples
+from .buildings import Building, BuildingSet, BuildingSource, footprint_samples
 from .config import Settings
+from .heights import estimate_heights
+from .overture import OvertureSource
 from .schemas import SceneCreate
 from .sources import OSMSource, SourceError
 
@@ -42,7 +44,7 @@ class SiteSceneCompiler:
     populate the inferred layer, which is written to the asset but hidden by default.
     """
 
-    version = "site_scene_0.2"
+    version = "site_scene_0.3"
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -51,7 +53,8 @@ class SiteSceneCompiler:
         self.dem = TerrariumDemSource(settings.request_timeout_seconds)
         self.satellite = SatelliteSampler(settings.request_timeout_seconds)
         self.imagery_dates = ImageryDateSource(settings.request_timeout_seconds)
-        self.buildings = OsmBuildingSource(OSMSource(
+        self.overture = OvertureSource(settings.cache_dir / "overture", settings.request_timeout_seconds)
+        self.buildings = BuildingSource(self.overture, OSMSource(
             settings.overpass_endpoints, settings.request_timeout_seconds, settings.max_segments,
             settings.cache_dir / "osm", settings.overpass_retries,
             settings.overpass_cache_ttl_hours), settings.scene_max_buildings)
@@ -76,7 +79,7 @@ class SiteSceneCompiler:
                 "message": f"{1 - observed_fraction:.0%} of elevation samples were missing "
                            "and copied from the nearest valid sample"})
 
-        progress("acquiring_osm_buildings", 26)
+        progress("acquiring_buildings", 26)
         extent = local_extent_m(request)
         try:
             mapped = self.buildings.fetch(request.bbox, extent)
@@ -84,6 +87,7 @@ class SiteSceneCompiler:
         except SourceError as error:
             mapped, building_state = BuildingSet(), "unavailable"
             warnings.append({"code": error.code, "message": str(error), "retryable": error.retryable})
+        heights = estimate_heights(mapped.buildings, extent[0] * extent[1])
         if mapped.omitted_count:
             warnings.append({"code": "BUILDING_LIMIT", "retryable": False,
                 "message": f"{mapped.omitted_count} smaller buildings were omitted"})
@@ -130,12 +134,14 @@ class SiteSceneCompiler:
         for building in mapped.buildings:
             start = len(gaussians)
             position = mapped_building_splats(gaussians, building, elevations, grid_size, extent)
-            assumed = building.height_source == "assumed_default"
-            add_object(f"building:osm:{building.osm_id}", "building", start, position, {
-                "geometry": "osm_footprint", "height": building.height_source,
+            estimated = building.height_source.startswith(("estimated", "assumed"))
+            add_object(f"building:{building.osm_id}", "building", start, position, {
+                "geometry": "mapped_footprint", "height": building.height_source,
                 "appearance": "generated", "state": "observed",
-                "confidence": .6 if assumed else .8,
-            }, height_m=round(building.height_m, 1))
+                "confidence": .5 if estimated else .8, "dataset": building.dataset,
+                "updated_at": building.updated_at,
+            }, height_m=round(building.height_m, 1), name=building.name,
+                height_range_m=[round(building.height_low, 1), round(building.height_high, 1)])
 
         # Regional priors never stand in for observations: they stay hidden until asked for.
         prior_buildings = 0 if mapped.buildings else max(4, min(40, int(profile.get("building_count", 12))))
@@ -192,9 +198,10 @@ class SiteSceneCompiler:
                  "state": "observed_satellite" if satellite_colors else "unavailable",
                  "url": satellite_url, "display_resolution_m": spacing,
                  "captured_at": captured_at},
-                {"name": "OpenStreetMap buildings", "state": building_state,
+                {"name": mapped.source_name, "state": building_state,
                  "license": "ODbL 1.0", "mapped_count": mapped.mapped_count,
-                 "shown_count": len(mapped.buildings), "captured_at": None},
+                 "shown_count": len(mapped.buildings), "captured_at": None,
+                 "release": mapped.release, "heights": heights},
                 {"name": "south_china_rural_v1", "state": "inferred",
                  "quality": .42, "visible_by_default": False},
             ],

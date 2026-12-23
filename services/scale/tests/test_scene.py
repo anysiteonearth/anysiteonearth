@@ -293,12 +293,12 @@ def test_footprint_parsing_clips_ranks_and_reads_heights():
                 way(111.8290, 27.5980, 111.8291, 27.5981, 3, building="no"), courtyard]
     result = parse_buildings({"elements": elements}, bbox, (1000, 1000), 2)
     assert (result.mapped_count, result.omitted_count) == (3, 1)
-    assert result.buildings[0].osm_id == "relation/9"
+    assert result.buildings[0].osm_id == "osm:relation/9"
     assert len(result.buildings[0].footprint.interiors) == 1
     assert result.buildings[1].footprint.bounds[0] == pytest.approx(-500)
-    assert building_height({"height": "100 ft"}) == (pytest.approx(30.48), "osm_height")
-    assert building_height({"building:levels": "10"}) == (32, "osm_levels")
-    assert building_height({"height": "tall"}) == (6, "assumed_default")
+    assert building_height({"height": "100 ft"})[::3] == (pytest.approx(30.48), "osm_height")
+    assert building_height({"building:levels": "10"}) == (32, 28, 42, "osm_levels")
+    assert building_height({"height": "tall"})[3] == "missing"
 
 
 @respx.mock

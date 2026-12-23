@@ -87,7 +87,7 @@ async def lifespan(_: FastAPI):
 
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Anysite Scale", version="1.5.1", lifespan=lifespan)
+app = FastAPI(title="Anysite Scale", version="1.6.0", lifespan=lifespan)
 app.add_middleware(StripPublicPrefixMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -154,7 +154,7 @@ async def upstream_storage_error_handler(_: Request, error: httpx.HTTPError) -> 
 
 @app.get("/healthz")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.5.1"}
+    return {"status": "ok", "version": "1.6.0"}
 
 
 @app.get("/readyz")

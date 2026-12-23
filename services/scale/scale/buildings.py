@@ -1,19 +1,21 @@
-"""Observed OpenStreetMap building footprints for 1 km site scenes."""
+"""Observed building footprints for 1 km site scenes, from Overture Maps or OpenStreetMap."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any
+from typing import Any, Callable
 
-from shapely.geometry import Point, Polygon, box
+from shapely import transform
+from shapely.geometry import Point, Polygon, box, shape
 from shapely.geometry.polygon import orient
 
 from .schemas import BBox
-from .sources import OSMSource
+from .overture import OvertureSource
+from .sources import OSMSource, SourceError
 
 METRES_PER_LEVEL = 3.2
-DEFAULT_HEIGHT_M = 6.0
+LEVEL_HEIGHT_RANGE_M = (2.8, 4.2)
 MAX_HEIGHT_M = 900.0
 
 
@@ -22,13 +24,23 @@ class Building:
     osm_id: str
     footprint: Polygon  # local metres: x east, y south, origin at the scene centre
     height_m: float
-    height_source: str  # osm_height | osm_levels | assumed_default
+    # osm_height | osm_levels | lidar | ml_height, or missing until heights.py estimates it:
+    # estimated_neighbours | estimated_area | assumed_low_rise
+    height_source: str
+    height_low: float = 0
+    height_high: float = 0
+    name: str | None = None
+    use: str | None = None
+    dataset: str = "OpenStreetMap"
+    updated_at: str | None = None
 
 
 @dataclass
 class BuildingSet:
     buildings: list[Building] = field(default_factory=list)
     mapped_count: int = 0
+    source_name: str = "OpenStreetMap buildings"
+    release: str | None = None
 
     @property
     def omitted_count(self) -> int:
@@ -56,14 +68,18 @@ def positive_number(value: Any) -> float | None:
     return number * 0.3048 if feet else number
 
 
-def building_height(tags: dict[str, str]) -> tuple[float, str]:
+def building_height(tags: dict[str, Any], measured_by: str = "osm_height"
+                    ) -> tuple[float, float, float, str]:
+    """Return (height, low, high, source). Intervals on recorded heights are engineering margins."""
     height = positive_number(tags.get("height"))
-    if height:
-        return min(height, MAX_HEIGHT_M), "osm_height"
+    if height and height <= MAX_HEIGHT_M:
+        margin = max(1.0, height * {"lidar": .02, "ml_height": .3}.get(measured_by, .1))
+        return height, max(1.0, height - margin), height + margin, measured_by
     levels = positive_number(tags.get("building:levels"))
-    if levels:
-        return min(levels * METRES_PER_LEVEL, MAX_HEIGHT_M), "osm_levels"
-    return DEFAULT_HEIGHT_M, "assumed_default"
+    if levels and levels * METRES_PER_LEVEL <= MAX_HEIGHT_M:
+        low, high = (levels * value for value in LEVEL_HEIGHT_RANGE_M)
+        return levels * METRES_PER_LEVEL, low, high, "osm_levels"
+    return 0, 0, 0, "missing"
 
 
 def element_rings(element: dict[str, Any]) -> list[tuple[list[dict[str, float]], list]]:
@@ -76,61 +92,125 @@ def element_rings(element: dict[str, Any]) -> list[tuple[list[dict[str, float]],
             if item.get("role") in {"outer", ""} and item.get("type") == "way"]
 
 
+def ranked(found: list[Building], limit: int, **details: Any) -> BuildingSet:
+    # When a dense district exceeds the budget, keep the volumes that shape the site.
+    found.sort(key=lambda item: (-item.footprint.area * max(item.height_m, 6), item.osm_id))
+    return BuildingSet(found[:limit], len(found), **details)
+
+
+def clipped_parts(outline: Any, area: Polygon) -> list[Polygon]:
+    clipped = (outline if outline.is_valid else outline.buffer(0)).intersection(area)
+    return [orient(part) for part in getattr(clipped, "geoms", [clipped])
+            if isinstance(part, Polygon) and part.area >= 4]
+
+
+def projector(bbox: BBox, extent: tuple[float, float]) -> Callable[[float, float], tuple[float, float]]:
+    """Map WGS84 to scene metres: x east, z south, origin at the centre."""
+    return lambda lon, lat: (
+        (lon - bbox.west) / (bbox.east - bbox.west) * extent[0] - extent[0] / 2,
+        (bbox.north - lat) / (bbox.north - bbox.south) * extent[1] - extent[1] / 2)
+
+
+def scene_area(extent: tuple[float, float]) -> Polygon:
+    return box(-extent[0] / 2, -extent[1] / 2, extent[0] / 2, extent[1] / 2)
+
+
 def parse_buildings(payload: dict[str, Any], bbox: BBox, extent: tuple[float, float],
                     limit: int) -> BuildingSet:
-    def local(ring: list[dict[str, float]]) -> list[tuple[float, float]]:
-        return [((point["lon"] - bbox.west) / (bbox.east - bbox.west) * extent[0] - extent[0] / 2,
-                 (bbox.north - point["lat"]) / (bbox.north - bbox.south) * extent[1] - extent[1] / 2)
-                for point in ring if point]
+    local, area = projector(bbox, extent), scene_area(extent)
 
-    area = box(-extent[0] / 2, -extent[1] / 2, extent[0] / 2, extent[1] / 2)
+    def ring_points(ring: list[dict[str, float]]) -> list[tuple[float, float]]:
+        return [local(point["lon"], point["lat"]) for point in ring if point]
+
     found: list[Building] = []
     for element in payload.get("elements", []):
         tags = element.get("tags") or {}
         if tags.get("building", "no") == "no":
             continue
-        height, source = building_height(tags)
+        height, low, high, source = building_height(tags)
+        use = tags["building"] if tags["building"] != "yes" else None
         for index, (outer, holes) in enumerate(element_rings(element)):
             if len(outer) < 4 or outer[0] != outer[-1]:
                 continue
-            shape = Polygon(local(outer))
-            shape = shape if shape.is_valid else shape.buffer(0)
+            outline = Polygon(ring_points(outer)).buffer(0)
             for hole in holes:
                 if len(hole) >= 4 and hole[0] == hole[-1]:
-                    shape = shape.difference(Polygon(local(hole)).buffer(0))
-            clipped = shape.intersection(area)
-            parts = [part for part in getattr(clipped, "geoms", [clipped])
-                     if isinstance(part, Polygon) and part.area >= 4]
-            for part_index, part in enumerate(parts):
+                    outline = outline.difference(Polygon(ring_points(hole)).buffer(0))
+            for part_index, part in enumerate(clipped_parts(outline, area)):
                 suffix = "" if index == part_index == 0 else f":{index}.{part_index}"
-                found.append(Building(f"{element['type']}/{element['id']}{suffix}",
-                                      orient(part), height, source))
-    # When a dense district exceeds the budget, keep the volumes that shape the site.
-    found.sort(key=lambda item: (-item.footprint.area * item.height_m, item.osm_id))
-    return BuildingSet(found[:limit], len(found))
+                found.append(Building(f"osm:{element['type']}/{element['id']}{suffix}", part, height,
+                                      source, low, high, tags.get("name"), use))
+    return ranked(found, limit)
 
 
-class OsmBuildingSource:
-    name = "OpenStreetMap buildings"
+OSM_TYPES = {"n": "node", "w": "way", "r": "relation"}
 
-    def __init__(self, osm: OSMSource, limit: int) -> None:
-        self.osm, self.limit = osm, limit
+
+def overture_id(row: dict[str, Any], source: dict[str, Any]) -> str:
+    """Keep the OpenStreetMap id when there is one, so users can open and correct the record."""
+    record = str(source.get("record_id") or "")
+    if source.get("dataset") == "OpenStreetMap" and record[:1] in OSM_TYPES:
+        return f"osm:{OSM_TYPES[record[0]]}/{record[1:].split('@')[0]}"
+    return f"overture:{row['id']}"
+
+
+def height_dataset(sources: list[dict[str, Any]]) -> str:
+    dataset = next((item["dataset"] for item in sources
+                    if "height" in str(item.get("property") or "")), sources[0]["dataset"])
+    if "lidar" in dataset.lower():
+        return "lidar"
+    return "osm_height" if dataset == "OpenStreetMap" else "ml_height"
+
+
+def parse_overture(rows: list[dict[str, Any]], bbox: BBox, extent: tuple[float, float], limit: int,
+                   release: str) -> BuildingSet:
+    local, area = projector(bbox, extent), scene_area(extent)
+    found: list[Building] = []
+    for row in rows:
+        if row.get("is_underground"):
+            continue
+        sources = row.get("sources") or [{"dataset": "unknown"}]
+        height, low, high, source = building_height(
+            {"height": row.get("height"), "building:levels": row.get("num_floors")},
+            height_dataset(sources))
+        geometry = transform(shape(row["geometry"]),
+                             lambda points: [local(lon, lat) for lon, lat in points])
+        for index, part in enumerate(clipped_parts(geometry, area)):
+            found.append(Building(
+                overture_id(row, sources[0]) + (f":{index}" if index else ""), part, height, source,
+                low, high, (row.get("names") or {}).get("primary"),
+                row.get("class") or row.get("subtype"), sources[0]["dataset"],
+                (sources[0].get("update_time") or "")[:10] or None))
+    return ranked(found, limit, source_name="Overture Maps buildings", release=release)
+
+
+class BuildingSource:
+    """Overture first; the public Overpass servers remain as a fallback."""
+
+    columns = ["id", "height", "num_floors", "names", "class", "subtype", "sources", "is_underground"]
+
+    def __init__(self, overture: OvertureSource, osm: OSMSource, limit: int) -> None:
+        self.overture, self.osm, self.limit = overture, osm, limit
 
     def fetch(self, bbox: BBox, extent: tuple[float, float]) -> BuildingSet:
-        payload, _ = self.osm._fetch_payload(building_query(bbox))
-        return parse_buildings(payload, bbox, extent, self.limit)
+        try:
+            rows, release = self.overture.fetch("building", bbox, self.columns)
+            return parse_overture(rows, bbox, extent, self.limit, release)
+        except SourceError:
+            payload, _ = self.osm._fetch_payload(building_query(bbox))
+            return parse_buildings(payload, bbox, extent, self.limit)
 
 
-def footprint_samples(shape: Polygon, step: float) -> list[tuple[float, float]]:
+def footprint_samples(footprint: Polygon, step: float) -> list[tuple[float, float]]:
     """Regular points inside a footprint; always at least one."""
-    west, north, east, south = shape.bounds
+    west, north, east, south = footprint.bounds
     columns = max(1, math.ceil((east - west) / step))
     rows = max(1, math.ceil((south - north) / step))
     points = [(west + (column + .5) * (east - west) / columns,
                north + (row + .5) * (south - north) / rows)
               for row in range(rows) for column in range(columns)]
-    inside = [point for point in points if shape.contains(Point(point))]
+    inside = [point for point in points if footprint.contains(Point(point))]
     if inside:
         return inside
-    centre = shape.representative_point()
+    centre = footprint.representative_point()
     return [(centre.x, centre.y)]
