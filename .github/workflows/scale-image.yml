@@ -1,0 +1,60 @@
+name: Scale image
+
+on:
+  pull_request:
+    paths:
+      - services/scale/**
+      - .github/workflows/scale-image.yml
+  push:
+    branches: [main]
+    paths:
+      - services/scale/**
+      - .github/workflows/scale-image.yml
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: docker build --tag scale:test services/scale
+      - run: services/scale/scripts/verify_image.sh scale:test
+
+  # Publishing does not deploy. Production pins a digest in re8ch/service-backend.
+  publish:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency: scale-image-publish
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/anysiteonearth/scale
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("services/scale/pyproject.toml", "rb"))["project"]["version"])')
+          echo "TAG=$IMAGE:$version-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$version" \
+            --tag "$IMAGE:$version-${GITHUB_SHA::12}" services/scale
+      - run: services/scale/scripts/verify_image.sh "$TAG"
+      - name: Publish
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$TAG"
+          docker inspect --format '{{index .RepoDigests 0}}' "$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
