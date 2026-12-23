@@ -5,19 +5,22 @@ from fastapi.testclient import TestClient
 
 from scale.api import app, get_repository, settings
 import httpx
+from PIL import Image
 import math
 import pytest
 import respx
 
 from scale.buildings import building_height, parse_buildings
 from scale.config import Settings
+from scale.imagery import SceneImage
 from scale.scene import (
-    SceneError, SiteSceneCompiler, apply_operations, fill_grid, imagery_date,
-    read_gaussian_ply, rewrite_gaussian_ply, sample_grid, satellite_export_url,
+    SceneError, SiteSceneCompiler, apply_operations, read_gaussian_ply, rewrite_gaussian_ply,
+    sample_grid,
 )
 from scale.schemas import SceneCreate
 from scale.sources import OSMSource, SourceError
 from scale.storage import MemoryRepository
+from scale.terrain import Terrain
 
 
 def scene_request():
@@ -27,19 +30,24 @@ def scene_request():
     })
 
 
-class StubDem:
-    def elevation_profile(self, bbox, points):
-        return [100 + index % 17 for index, _ in enumerate(points)]
+class StubTerrain:
+    def __init__(self, observed=1.0, horizon=(0.0,) * 72):
+        self.observed, self.skyline = observed, horizon
+
+    def fetch(self, bbox, extent, buildings, grid, size):
+        if not self.observed:
+            return None
+        return Terrain([100.0 + index % 17 for index in range(size * size)], size, self.observed,
+                       "Copernicus DEM GLO-30", .2, 1.5)
+
+    def horizon(self, bbox, ground_m):
+        return list(self.skyline) if self.skyline else None
 
 
-class StubSatellite:
-    def sample(self, url, columns, rows):
-        return [(60, 100, 45)] * (columns * rows)
-
-
-class StubDates:
-    def fetch(self, center):
-        return "2025-03-14"
+class StubImagery:
+    def fetch(self, bbox, extent):
+        return SceneImage(Image.new("RGB", (200, 200), (60, 100, 45)), "Copernicus Sentinel-2 L2A",
+                          "terms", "credit", "2026-03-14", 10, "S2A_TEST", 1.0)
 
 
 class StubBuildings:
@@ -53,16 +61,15 @@ class StubBuildings:
 
 
 class StubProfile:
-    def classify(self, request, satellite_url):
+    def classify(self, request, imagery):
         return {"terrain": "hilly_rural", "building_count": 8,
                 "vegetation_clusters": 20, "provider": "test"}
 
 
 def stub_compiler(tmp_path):
     compiler = SiteSceneCompiler(Settings(scene_asset_dir=tmp_path, cache_dir=tmp_path))
-    compiler.dem = StubDem()
-    compiler.satellite = StubSatellite()
-    compiler.imagery_dates = StubDates()
+    compiler.terrain = StubTerrain()
+    compiler.imagery = StubImagery()
     compiler.buildings = StubBuildings()
     compiler.profile_provider = StubProfile()
     return compiler
@@ -232,22 +239,36 @@ def test_missing_records_and_failed_source_are_distinguished(tmp_path):
 
 def test_dem_failure_is_retryable_and_partial_coverage_is_reported(tmp_path):
     compiler = stub_compiler(tmp_path)
-    compiler.dem.elevation_profile = lambda bbox, points: [None] * len(points)
+    compiler.terrain = StubTerrain(observed=0)
     with pytest.raises(SceneError) as caught:
         compiler.compile(uuid4(), scene_request(), lambda *_: None)
     assert (caught.value.code, caught.value.retryable) == ("DEM_UNAVAILABLE", True)
 
-    compiler.dem.elevation_profile = lambda bbox, points: [
-        None if index % 4 == 0 else 100.0 for index in range(len(points))]
+    compiler.terrain = StubTerrain(observed=.75, horizon=None)
     manifest = compiler.compile(uuid4(), scene_request(), lambda *_: None)["manifest"]
     assert manifest["gaussian"]["groups"][0]["provenance"] == "partially_observed"
-    assert manifest["elevation"]["observed_fraction"] == pytest.approx(.75, abs=.01)
-    assert manifest["warnings"][0]["code"] == "DEM_PARTIAL_COVERAGE"
+    assert manifest["elevation"]["observed_fraction"] == .75
+    assert [item["code"] for item in manifest["warnings"]] == [
+        "DEM_PARTIAL_COVERAGE", "HORIZON_UNAVAILABLE"]
 
 
-def test_grid_helpers_use_nearest_sample_and_bilinear_height():
-    values, observed = fill_grid([10.0, None, None, 40.0], 2)
-    assert (values, observed) == ([10.0, 10.0, 10.0, 40.0], .5)
+def test_imagery_is_credited_and_its_absence_is_not_fatal(tmp_path):
+    compiler = stub_compiler(tmp_path)
+    manifest = compiler.compile(uuid4(), scene_request(), lambda *_: None)["manifest"]
+    record = source(manifest, "Copernicus Sentinel-2 L2A")
+    assert (record["captured_at"], record["attribution"]) == ("2026-03-14", "credit")
+    assert (tmp_path / manifest["scene_id"] / "imagery.png").exists()
+
+    def broken(*_):
+        raise httpx.ConnectError("down")
+
+    compiler.imagery.fetch = broken
+    manifest = compiler.compile(uuid4(), scene_request(), lambda *_: None)["manifest"]
+    assert source(manifest, "Satellite imagery")["state"] == "unavailable"
+    assert not (tmp_path / manifest["scene_id"] / "imagery.png").exists()
+
+
+def test_grid_uses_bilinear_height():
     assert sample_grid([0, 10, 0, 10], 2, (100, 100), 0, 0) == pytest.approx(5)
 
 
@@ -308,13 +329,6 @@ def test_overpass_timeout_reported_as_success_is_not_treated_as_empty(tmp_path):
     with pytest.raises(SourceError):
         OSMSource(["https://overpass.test/"], 1, 10, tmp_path, 0)._fetch_payload("query")
     assert not list(tmp_path.glob("*.json"))
-
-
-def test_imagery_date_and_export_aspect():
-    assert imagery_date({"results": [{"attributes": {"DATE (YYYYMMDD)": "20240307"}}]}) == "2024-03-07"
-    assert imagery_date({"results": [{"attributes": {"DATE (YYYYMMDD)": "Null"}}]}) is None
-    url = satellite_export_url({"west": 0, "east": .02, "south": 0, "north": .01})
-    assert "size=1024,512" in url
 
 
 def test_readiness_reports_database_failure():
