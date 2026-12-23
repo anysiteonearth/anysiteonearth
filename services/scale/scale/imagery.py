@@ -43,7 +43,8 @@ class SceneImage:
 def mgrs_squares(lng: float, lat: float) -> list[tuple[int, str, str]]:
     """Return the UTM zone, latitude band and 100 km square used to name Sentinel-2 tiles.
 
-    Close to a zone border the tile may only be published in the neighbouring zone.
+    Close to a zone border the tile may only be published in the neighbouring zone. Near the equator
+    that zone's lettered columns can end before they reach the point, and then it has no tile here.
     """
     position = (lng + 180) / 6
     zone = min(60, int(position) + 1)
@@ -51,14 +52,18 @@ def mgrs_squares(lng: float, lat: float) -> list[tuple[int, str, str]]:
         zone = 32
     share = position % 1
     neighbour = zone - 1 if share < .2 else zone + 1 if share > .8 else None
-    return [mgrs_square(lng, lat, item) for item in (zone, neighbour) if item and item <= 60]
+    squares = (mgrs_square(lng, lat, item) for item in (zone, neighbour) if item and item <= 60)
+    return [square for square in squares if square]
 
 
-def mgrs_square(lng: float, lat: float, zone: int) -> tuple[int, str, str]:
+def mgrs_square(lng: float, lat: float, zone: int) -> tuple[int, str, str] | None:
     band = BAND_LETTERS[max(0, min(19, int((lat + 80) // 8)))]
     east, north = Transformer.from_crs(4326, (32600 if lat >= 0 else 32700) + zone,
                                        always_xy=True).transform(lng, lat)
-    column = COLUMN_LETTERS[zone % 3][int(east // 100_000) - 1]
+    index = int(east // 100_000) - 1
+    if not 0 <= index < 8:
+        return None
+    column = COLUMN_LETTERS[zone % 3][index]
     row = ROW_LETTERS[(int(north // 100_000) + (0 if zone % 2 else 5)) % 20]
     return zone, band, column + row
 
