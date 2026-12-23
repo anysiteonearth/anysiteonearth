@@ -318,7 +318,8 @@ def get_scene_asset(scene_id: UUID, asset_name: str, request: Request,
                     storage: Repository = Depends(get_repository)) -> Response:
     require_scene(scene_id, storage)
     require_scene_token(scene_id, view_token, storage)
-    allowed = asset_name in {"scene.json", "scene.ply", "imagery.png"} or (
+    allowed = asset_name in {
+        "scene.json", "scene.ply", "site.json", "imagery.png"} or (
         asset_name.startswith("scene-r") and asset_name.endswith((".json", ".ply")) and
         asset_name[7:asset_name.rfind(".")].isdigit())
     if not allowed:

@@ -19,6 +19,7 @@ from shapely.strtree import STRtree
 
 from .buildings import Building, BuildingSet, BuildingSource, footprint_samples
 from .config import Settings
+from .context import SiteContextSource, site_document
 from .heights import estimate_heights
 from .imagery import SceneImage, create_imagery
 from .overture import OvertureSource
@@ -58,6 +59,7 @@ class SiteSceneCompiler:
             settings.overpass_endpoints, settings.request_timeout_seconds, settings.max_segments,
             settings.cache_dir / "osm", settings.overpass_retries,
             settings.overpass_cache_ttl_hours), settings.scene_max_buildings)
+        self.context = SiteContextSource(self.overture)
         self.profile_provider = RegionProfileProvider(settings)
         settings.scene_asset_dir.mkdir(parents=True, exist_ok=True)
 
@@ -101,7 +103,11 @@ class SiteSceneCompiler:
             warnings.append({"code": "HORIZON_UNAVAILABLE", "retryable": True,
                 "message": "Hills beyond the scene could not be read, so sunlight may be overestimated"})
 
-        progress("classifying_regional_archetype", 34)
+        progress("reading_surroundings", 32)
+        context = self.context.fetch(request.bbox, extent)
+        warnings += context["warnings"]
+
+        progress("classifying_regional_archetype", 38)
         rng = random.Random(request.seed)
         gaussians: list[dict[str, Any]] = []
         groups: list[dict[str, Any]] = []
@@ -213,6 +219,10 @@ class SiteSceneCompiler:
                  "license": "ODbL 1.0", "mapped_count": mapped.mapped_count,
                  "shown_count": len(mapped.buildings), "captured_at": None,
                  "release": mapped.release, "heights": heights},
+                *({"name": f"Overture Maps {name}", "state": state, "release": context["release"],
+                   "license": "CDLA-Permissive 2.0 / Apache 2.0" if name == "places" else "ODbL 1.0",
+                   "shown_count": len(context["layers"][name]), "captured_at": None}
+                  for name, state in context["states"].items()),
                 {"name": "south_china_rural_v1", "state": "inferred",
                  "quality": .42, "visible_by_default": False},
             ],
@@ -222,11 +232,15 @@ class SiteSceneCompiler:
                              "capture_reconstruction": self.settings.scene_gpu_enabled},
             "operations": [], "generated_at": datetime.now(timezone.utc).isoformat(),
         }
+        (asset_dir / "site.json").write_text(
+            json.dumps(site_document(manifest, mapped.buildings, context), ensure_ascii=False,
+                       separators=(",", ":")), encoding="utf-8")
         (asset_dir / "scene.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         progress("scene_ready", 96)
         return {"manifest": manifest, "assets": {
             **({"imagery": f"/v1/scenes/{scene_id}/assets/imagery.png"} if imagery else {}),
             "scene": f"/v1/scenes/{scene_id}/assets/scene.json",
+            "site": f"/v1/scenes/{scene_id}/assets/site.json",
             "gaussian": f"/v1/scenes/{scene_id}/assets/scene.ply",
         }}
 
