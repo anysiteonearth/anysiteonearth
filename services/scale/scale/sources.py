@@ -157,6 +157,9 @@ class OSMSource:
                     )
                     response.raise_for_status()
                     payload = response.json()
+                    # Overpass reports server-side timeouts as HTTP 200 with partial elements.
+                    if "error" in str(payload.get("remark", "")).lower():
+                        raise ValueError("Overpass returned an incomplete result")
                     temporary = cache_path.with_suffix(".tmp")
                     temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                     temporary.replace(cache_path)
