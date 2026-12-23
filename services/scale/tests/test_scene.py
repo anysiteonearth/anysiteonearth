@@ -1,5 +1,5 @@
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 
@@ -140,6 +140,35 @@ def test_scene_api_tokens_and_revision(tmp_path, monkeypatch):
             headers={"X-Scene-Edit-Token": credentials["edit_token"]})
         assert conflict.status_code == 409
     app.dependency_overrides.clear()
+
+
+def test_scene_assets_are_compressed_when_accepted(tmp_path, monkeypatch):
+    repository = MemoryRepository()
+    monkeypatch.setattr(settings, "scene_asset_dir", tmp_path)
+    app.dependency_overrides[get_repository] = lambda: repository
+    try:
+        with TestClient(app) as client:
+            created = client.post("/v1/scenes", json=scene_request().model_dump(mode="json")).json()
+            scene_id = created["scene_id"]
+            stub_compiler(tmp_path).compile(scene_id=UUID(scene_id), request=scene_request(),
+                                            progress=lambda *_: None)
+            stored = (tmp_path / scene_id / "scene.ply").read_bytes()
+            url = f"/v1/scenes/{scene_id}/assets/scene.ply?view_token={created['view_token']}"
+
+            packed = client.get(url, headers={"Accept-Encoding": "gzip, br",
+                                              "Origin": settings.allowed_origins[0]})
+            assert packed.headers["content-encoding"] == "gzip"
+            assert int(packed.headers["content-length"]) < len(stored) / 2
+            assert packed.content == stored
+            assert "accept-encoding" in packed.headers["vary"].lower()
+            assert packed.headers["access-control-allow-origin"] == settings.allowed_origins[0]
+
+            for header in ("identity", "br, gzip;q=0"):
+                plain = client.get(url, headers={"Accept-Encoding": header})
+                assert "content-encoding" not in plain.headers
+                assert plain.content == stored
+    finally:
+        app.dependency_overrides.clear()
 
 
 def way(west, south, east, north, osm_id=1, **tags):
