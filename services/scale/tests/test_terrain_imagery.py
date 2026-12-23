@@ -76,6 +76,21 @@ def test_mgrs_names_match_published_tiles():
     assert (49, "Q", "HE") in mgrs_squares(114.0550, 22.5410)
 
 
+@pytest.mark.parametrize(("lng", "lat", "tile"), [
+    (-77.043, -12.046, (18, "L", "TM")), (120.984, 14.5995, (51, "P", "TS")),
+    (36.817, -1.286, (37, "M", "BU"))])
+def test_a_neighbouring_zone_without_a_column_is_skipped(lng, lat, tile):
+    # Lima, Manila and Nairobi lie beyond the last lettered column of the zone to their west.
+    assert mgrs_squares(lng, lat) == [tile]
+
+
+def test_every_place_has_a_tile_name():
+    for lat in range(-83, 84, 7):
+        for step in range(720):
+            squares = mgrs_squares(-180 + step / 2 + .05, lat + .5)
+            assert squares and all(len(square) == 2 for _, _, square in squares)
+
+
 @respx.mock
 def test_newest_clear_scene_is_used(monkeypatch):
     clouds = {"S2A_51RUQ_20261130_0_L2A": 70, "S2B_51RUQ_20261120_0_L2A": 20, "S2C_51RUQ_20261103_0_L2A": 5}
