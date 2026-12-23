@@ -55,6 +55,6 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
         run: |
-          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push "$TAG"
-          docker inspect --format '{{index .RepoDigests 0}}' "$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          skopeo copy --retry-times 3 --digestfile digest "docker-daemon:$TAG" "docker://$TAG"
+          echo "$IMAGE@$(cat digest)" | tee -a "$GITHUB_STEP_SUMMARY"
