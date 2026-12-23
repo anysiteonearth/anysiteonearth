@@ -1,22 +1,26 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useEffect, useMemo, useState } from 'react';
-import { Activity, AlertTriangle, Loader2, Map, Satellite, Waves } from 'lucide-react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { Activity, AlertTriangle, Check, Download, Loader2, Map, Pencil, RotateCcw, Satellite, ShieldCheck, Upload, Waves, X } from 'lucide-react';
 import {
-  getScaleAnalysis, getScaleResult, getTripTwin, getTripTwinResult, startScaleAnalysis,
-  startTripTwin, submitGpsTrace,
+  downloadFieldMission, getLearningTasks, getScaleAnalysis, getScaleResult, getTargetHistory, getTripTwin,
+  getTripTwinResult, importFieldMission, startScaleAnalysis, startTripTwin, submitGpsTrace,
+  submitMapFeedback, MapFeedbackInput,
 } from '@/lib/scaleClient';
 import TripTwinPlayer from '@/components/TripTwinPlayer';
+import LearningReviewConsole from '@/components/LearningReviewConsole';
 import {
   Region,
   ScaleActivity,
   ScaleAnyFeature,
   ScaleCandidateProperties,
   ScaleFeatureCollection,
+  ScaleLearningTasks,
   ScaleRouteProperties,
   ScaleRoadProperties,
   ScaleSeason,
+  ScaleTargetHistory,
   TripTwinResult,
   TwinScenario,
 } from '@/types';
@@ -50,11 +54,18 @@ export default function ScaleWorkspace() {
   const [stage, setStage] = useState('尚未分析');
   const [progress, setProgress] = useState(0);
   const [result, setResult] = useState<ScaleFeatureCollection | null>(null);
+  const [learningTasks, setLearningTasks] = useState<ScaleLearningTasks | null>(null);
+  const [targetHistory, setTargetHistory] = useState<ScaleTargetHistory | null>(null);
   const [selected, setSelected] = useState<ScaleAnyFeature | null>(null);
   const [season, setSeason] = useState<ScaleSeason>('summer');
   const [showExploration, setShowExploration] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [gpsMessage, setGpsMessage] = useState<string | null>(null);
+  const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
+  const [missionMessage, setMissionMessage] = useState<string | null>(null);
+  const [editCoordinates, setEditCoordinates] = useState<number[][] | null>(null);
+  const [mapRevision, setMapRevision] = useState(0);
+  const [showLearningReview, setShowLearningReview] = useState(false);
   const [twinId, setTwinId] = useState<string | null>(null);
   const [twinStage, setTwinStage] = useState<string | null>(null);
   const [twinResult, setTwinResult] = useState<TripTwinResult | null>(null);
@@ -116,6 +127,25 @@ export default function ScaleWorkspace() {
     return () => window.clearInterval(timer);
   }, [twinId, twinResult]);
 
+  useEffect(() => {
+    if (!analysisId || !result) { setLearningTasks(null); return; }
+    let cancelled = false;
+    void getLearningTasks(analysisId, activity).then((tasks) => {
+      if (!cancelled) setLearningTasks(tasks);
+    }).catch(() => { if (!cancelled) setLearningTasks(null); });
+    return () => { cancelled = true; };
+  }, [activity, analysisId, mapRevision, result]);
+
+  useEffect(() => {
+    if (!analysisId || !selected) { setTargetHistory(null); return; }
+    let cancelled = false;
+    const targetType = targetTypeForFeature(selected);
+    void getTargetHistory(analysisId, targetType, String(selected.id)).then((history) => {
+      if (!cancelled) setTargetHistory(history);
+    }).catch(() => { if (!cancelled) setTargetHistory(null); });
+    return () => { cancelled = true; };
+  }, [analysisId, mapRevision, selected]);
+
   const selectedScore = useMemo(() => {
     if (!selected) return null;
     if (!('source_highway' in selected.properties)) return null;
@@ -141,14 +171,44 @@ export default function ScaleWorkspace() {
     }
   };
 
-  const uploadGps = async (file: File, targetId: string) => {
+  const exportMission = async () => {
+    if (!analysisId) return;
+    setMissionMessage('正在生成离线任务包…');
+    try {
+      await downloadFieldMission(analysisId, activity);
+      setMissionMessage('GeoJSON 任务包已下载，可在 QGIS/QField 离线填写。');
+    } catch (requestError) {
+      setMissionMessage(requestError instanceof Error ? requestError.message : '任务包导出失败');
+    }
+  };
+
+  const uploadMission = async (file: File) => {
+    setMissionMessage('正在同步现场任务包…');
+    try {
+      const outcome = await importFieldMission(file);
+      setMissionMessage(`已接收 ${outcome.accepted_count} 条；重复 ${outcome.duplicate_count} 条；` +
+        `未填写 ${outcome.skipped_count} 条；失败 ${outcome.failed_count} 条。`);
+      if (analysisId === outcome.analysis_id && outcome.accepted_count > 0) {
+        const refreshed = await getScaleResult(analysisId);
+        setResult(refreshed); setMapRevision((value) => value + 1);
+      }
+    } catch (requestError) {
+      setMissionMessage(requestError instanceof Error ? requestError.message : '任务包同步失败');
+    }
+  };
+
+  const uploadGps = async (file: File, targetId: string,
+    targetType: MapFeedbackInput['targetType'], observerId: string) => {
     if (!analysisId) return;
     setGpsMessage('正在匹配私有 GPS 轨迹…');
     try {
       const geometry = await parseGpsFile(file);
-      const accepted = await submitGpsTrace(analysisId, targetId, geometry);
+      const accepted = await submitGpsTrace(analysisId, targetType, targetId, geometry, observerId);
       setGpsMessage(`轨迹覆盖 ${Math.round(accepted.coverage * 100)}%，状态：${accepted.verification_state}`);
-      setResult(await getScaleResult(analysisId));
+      const refreshed = await getScaleResult(analysisId);
+      setResult(refreshed); setMapRevision((value) => value + 1);
+      const updated = findFeature(refreshed, targetType, targetId);
+      if (updated) setSelected(updated);
     } catch (requestError) {
       setGpsMessage(requestError instanceof Error ? requestError.message : 'GPS 轨迹提交失败');
     }
@@ -168,6 +228,38 @@ export default function ScaleWorkspace() {
     }
   };
 
+  const saveFeedback = async (feedback: MapFeedbackInput) => {
+    if (!analysisId) return;
+    setFeedbackMessage('正在保存现场修订…');
+    try {
+      const accepted = await submitMapFeedback(analysisId, feedback);
+      const refreshed = await getScaleResult(analysisId);
+      setResult(refreshed);
+      setMapRevision((value) => value + 1);
+      setEditCoordinates(null);
+      const updated = findFeature(refreshed, feedback.targetType, feedback.targetId);
+      if (updated) setSelected(updated);
+      setFeedbackMessage(`修订 r${accepted.revision} 已保存 · ${accepted.verification_state}` +
+        ` · 已进入独立证据复核${accepted.learning_state === 'pending_independent_review'
+          ? '，批准后可用于学习' : ''}`);
+    } catch (requestError) {
+      setFeedbackMessage(requestError instanceof Error ? requestError.message : '现场修订保存失败');
+      throw requestError;
+    }
+  };
+
+  const refreshReviewedEvidence = async (reviewedAnalysisId: string) => {
+    if (!analysisId || reviewedAnalysisId !== analysisId) return;
+    const refreshed = await getScaleResult(analysisId);
+    setResult(refreshed); setMapRevision((value) => value + 1);
+    if (selected) {
+      const targetType = 'source_highway' in selected.properties ? 'road_segment'
+        : 'candidate_type' in selected.properties ? 'candidate_corridor' : 'scenic_loop';
+      const updated = findFeature(refreshed, targetType, selected.id);
+      if (updated) setSelected(updated);
+    }
+  };
+
   return (
     <main className="scale-shell">
       <header className="scale-header">
@@ -176,11 +268,16 @@ export default function ScaleWorkspace() {
           <h1>杨市镇乡间道路尺度分析</h1>
           <p>以 OSM 路网为骨架，用 Sentinel‑2 10 米光谱环境判断植被、水体与湿润背景。</p>
         </div>
-        <button type="button" className="scale-run" onClick={start} disabled={running}>
-          {running ? <Loader2 className="is-spinning" size={17} /> : <Satellite size={17} />}
-          {running ? `分析中 ${progress}%` : '运行免费数据分析'}
-        </button>
+        <div className="scale-header-actions"><button type="button" onClick={() => setShowLearningReview(true)}>
+          <ShieldCheck size={16} />学习复核</button>
+          <button type="button" className="scale-run" onClick={start} disabled={running}>
+            {running ? <Loader2 className="is-spinning" size={17} /> : <Satellite size={17} />}
+            {running ? `分析中 ${progress}%` : '运行免费数据分析'}
+          </button></div>
       </header>
+
+      {showLearningReview && <LearningReviewConsole onClose={() => setShowLearningReview(false)}
+        onEvidenceChanged={refreshReviewedEvidence} />}
 
       {(running || result) && <section className={`scale-progress-card ${result ? 'is-complete' : ''}`}>
         <div><span>{result ? '分析完成' : progressCopy.title}</span><strong>{progress}%</strong></div>
@@ -211,6 +308,24 @@ export default function ScaleWorkspace() {
             {showExploration ? '含未验证探索路线' : '仅显示已知道路'}
           </button></div>
         </div>
+        <div className="scale-control-group scale-field-control">
+          <span>④ 现场任务</span>
+          <div>
+            <button type="button" disabled={!result} onClick={exportMission}>
+              <Download size={14} />导出离线包
+            </button>
+            <label className={!result ? 'is-disabled' : ''}>
+              <Upload size={14} />回传 GeoJSON
+              <input type="file" accept=".geojson,application/geo+json,application/json" disabled={!result}
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  if (file) void uploadMission(file);
+                  event.currentTarget.value = '';
+                }} />
+            </label>
+          </div>
+          {missionMessage && <small>{missionMessage}</small>}
+        </div>
       </section>
 
       {error && (
@@ -223,7 +338,10 @@ export default function ScaleWorkspace() {
       <section className="scale-main">
         <div className="scale-map-wrap">
           <ScaleMap result={result} activity={activity} analysisId={analysisId} season={season}
-            showExploration={showExploration} onSelect={setSelected} />
+            showExploration={showExploration} onSelect={(feature) => {
+              setSelected(feature); setEditCoordinates(null); setFeedbackMessage(null);
+            }} editCoordinates={editCoordinates} onEditCoordinates={setEditCoordinates}
+            revision={mapRevision} learningTasks={learningTasks} />
           <div className="scale-legend">
             <span><i className="excellent" />推荐</span>
             <span><i className="moderate" />谨慎</span>
@@ -244,25 +362,50 @@ export default function ScaleWorkspace() {
                 <div><dt><Waves size={14} />湿润风险</dt><dd>{Math.round(selected.properties.wetness_risk * 100)}</dd></div>
                 <div><dt><Activity size={14} />置信度</dt><dd>{Math.round(selected.properties.confidence * 100)}</dd></div>
                 <div><dt><Map size={14} />观测状态</dt><dd>{selected.properties.observation_state}</dd></div>
+                {selected.properties.evidence_ledger_summary && <div><dt>证据账本</dt><dd>{
+                  `${selected.properties.evidence_ledger_summary.approved_count} 已批准 · ${
+                    selected.properties.evidence_ledger_summary.pending_count} 待复核 · ${
+                    selected.properties.evidence_ledger_summary.rejected_count} 已拒绝 · ${
+                    selected.properties.evidence_ledger_summary.conflict_count ?? 0} 冲突`}</dd></div>}
                 <div><dt>NDVI</dt><dd>{selected.properties.ndvi?.toFixed(2) ?? '无数据'}</dd></div>
                 <div><dt>NDWI</dt><dd>{selected.properties.ndwi?.toFixed(2) ?? '无数据'}</dd></div>
               </dl>
               <div className="scale-evidence">
                 <h3>判断依据</h3>
+                {'learning_priority' in selected.properties && 'learning_reasons' in selected.properties && <p><strong>现场采样优先级 {
+                  Math.round(Number(selected.properties.learning_priority) * 100)}</strong><br />{
+                  (selected.properties.learning_reasons as string[]).join('；')}</p>}
                 {selected.properties.explanations.map((text) => <p key={text}>{text}</p>)}
                 {selected.properties.evidence.map((item) => (
                   <p key={item.source}><strong>{item.source}</strong> · {item.native_resolution_m ? `${item.native_resolution_m} m` : 'vector'} · quality {Math.round(item.quality * 100)}</p>
                 ))}
               </div>
+              <EvidenceTimeline history={targetHistory} />
+              <ObservationEditor feature={selected} targetType="road_segment" analysisReady={Boolean(analysisId)}
+                editCoordinates={editCoordinates} message={feedbackMessage}
+                gpsMessage={gpsMessage} onEditCoordinates={setEditCoordinates} onSubmit={saveFeedback}
+                onUploadGps={uploadGps} />
             </>
           ) : selected && 'candidate_type' in selected.properties ? (
-            <CandidateInspector properties={selected.properties as ScaleCandidateProperties}
-              targetId={String(selected.id)} analysisReady={Boolean(analysisId)}
-              gpsMessage={gpsMessage} onUpload={uploadGps} />
+            <>
+              <CandidateInspector properties={selected.properties as ScaleCandidateProperties} />
+              <EvidenceTimeline history={targetHistory} />
+              <ObservationEditor feature={selected} targetType="candidate_corridor"
+                analysisReady={Boolean(analysisId)} editCoordinates={editCoordinates}
+                message={feedbackMessage} gpsMessage={gpsMessage}
+                onEditCoordinates={setEditCoordinates} onSubmit={saveFeedback} onUploadGps={uploadGps} />
+            </>
           ) : selected && 'route_type' in selected.properties ? (
-            <RouteInspector properties={selected.properties as ScaleRouteProperties}
-              routeId={String(selected.id)} scenario={twinScenario} twinStage={twinStage}
-              onScenario={setTwinScenario} onCreate={createTwin} />
+            <>
+              <RouteInspector properties={selected.properties as ScaleRouteProperties}
+                routeId={String(selected.id)} scenario={twinScenario} twinStage={twinStage}
+                onScenario={setTwinScenario} onCreate={createTwin} />
+              <EvidenceTimeline history={targetHistory} />
+              <ObservationEditor feature={selected} targetType="scenic_loop"
+                analysisReady={Boolean(analysisId)} editCoordinates={editCoordinates}
+                message={feedbackMessage} gpsMessage={gpsMessage}
+                onEditCoordinates={setEditCoordinates} onSubmit={saveFeedback} onUploadGps={uploadGps} />
+            </>
           ) : (
             <div className="scale-empty">
               <Map size={24} />
@@ -281,6 +424,175 @@ export default function ScaleWorkspace() {
       {twinResult && <TripTwinPlayer result={twinResult} />}
     </main>
   );
+}
+
+function findFeature(result: ScaleFeatureCollection, targetType: MapFeedbackInput['targetType'],
+  targetId: string): ScaleAnyFeature | null {
+  if (targetType === 'road_segment') {
+    return result.features.find((feature) => String(feature.id) === targetId) ?? null;
+  }
+  const layer = targetType === 'candidate_corridor'
+    ? result.layers?.candidate_corridors : result.layers?.scenic_loops;
+  return (layer?.features.find((feature) => String(feature.id) === targetId) as ScaleAnyFeature | undefined) ?? null;
+}
+
+function targetTypeForFeature(feature: ScaleAnyFeature): MapFeedbackInput['targetType'] {
+  return 'source_highway' in feature.properties ? 'road_segment'
+    : 'candidate_type' in feature.properties ? 'candidate_corridor' : 'scenic_loop';
+}
+
+function ObservationEditor({ feature, targetType, analysisReady, editCoordinates, message, gpsMessage,
+  onEditCoordinates, onSubmit, onUploadGps }: {
+  feature: ScaleAnyFeature;
+  targetType: MapFeedbackInput['targetType'];
+  analysisReady: boolean;
+  editCoordinates: number[][] | null;
+  message: string | null;
+  gpsMessage: string | null;
+  onEditCoordinates: (coordinates: number[][] | null) => void;
+  onSubmit: (feedback: MapFeedbackInput) => Promise<void>;
+  onUploadGps: (file: File, targetId: string, targetType: MapFeedbackInput['targetType'],
+    observerId: string) => Promise<void>;
+}) {
+  const [exists, setExists] = useState<'unchanged' | 'yes' | 'no'>('unchanged');
+  const [surfaceClass, setSurfaceClass] = useState('');
+  const [obstacle, setObstacle] = useState('');
+  const [note, setNote] = useState('');
+  const [evidenceUrl, setEvidenceUrl] = useState('');
+  const [passableBy, setPassableBy] = useState<ScaleActivity[]>([]);
+  const [notPassableBy, setNotPassableBy] = useState<ScaleActivity[]>([]);
+  const [visibility, setVisibility] = useState<'private' | 'public'>('private');
+  const [fieldLocation, setFieldLocation] = useState<{ point: GeoJSON.Point; accuracy: number } | null>(null);
+  const [locationMessage, setLocationMessage] = useState('');
+  const [gpsObserverId, setGpsObserverId] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setExists('unchanged'); setSurfaceClass(''); setObstacle(''); setNote('');
+    setEvidenceUrl(''); setPassableBy([]); setNotPassableBy([]); setVisibility('private');
+    setFieldLocation(null); setLocationMessage('');
+  }, [feature.id]);
+
+  const geometryReady = Boolean(editCoordinates && editCoordinates.length >= 2);
+  const hasChanges = exists !== 'unchanged' || surfaceClass || obstacle || note || evidenceUrl ||
+    passableBy.length > 0 || notPassableBy.length > 0 || geometryReady || Boolean(fieldLocation);
+  const toggleActivity = (value: ScaleActivity) => {
+    if (passableBy.includes(value)) {
+      setPassableBy((items) => items.filter((item) => item !== value));
+      setNotPassableBy((items) => [...items, value]);
+    } else if (notPassableBy.includes(value)) {
+      setNotPassableBy((items) => items.filter((item) => item !== value));
+    } else {
+      setPassableBy((items) => [...items, value]);
+    }
+  };
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!hasChanges) return;
+    setSaving(true);
+    try {
+      await onSubmit({
+        targetType,
+        targetId: String(feature.id),
+        exists: exists === 'unchanged' ? undefined : exists === 'yes',
+        surfaceClass,
+        passableBy,
+        notPassableBy,
+        obstacle,
+        note,
+        evidenceUrls: evidenceUrl ? [evidenceUrl] : [],
+        correctionGeometry: geometryReady
+          ? { type: 'LineString', coordinates: editCoordinates! } : undefined,
+        fieldLocation: fieldLocation?.point,
+        locationAccuracyM: fieldLocation?.accuracy,
+        visibility,
+      });
+      setExists('unchanged'); setSurfaceClass(''); setObstacle(''); setNote('');
+      setEvidenceUrl(''); setPassableBy([]); setNotPassableBy([]); setFieldLocation(null);
+    } finally { setSaving(false); }
+  };
+
+  return <form className="scale-observation-editor" onSubmit={submit}>
+    <div className="scale-observation-head">
+      <div><span className="scale-kicker">Human correction</span><h3>现场校正</h3></div>
+      <span>r{Number((feature.properties as unknown as Record<string, unknown>).human_revision ?? 0)}</span>
+    </div>
+    <label>对象是否真实存在</label>
+    <div className="scale-confirm-row">
+      <button type="button" className={exists === 'yes' ? 'is-positive' : ''}
+        onClick={() => setExists(exists === 'yes' ? 'unchanged' : 'yes')}><Check size={14} />确认存在</button>
+      <button type="button" className={exists === 'no' ? 'is-negative' : ''}
+        onClick={() => setExists(exists === 'no' ? 'unchanged' : 'no')}><X size={14} />现场不存在</button>
+    </div>
+    <label>校正线形</label>
+    {editCoordinates === null ?
+      <button type="button" className="scale-editor-button" onClick={() => onEditCoordinates([])}>
+        <Pencil size={14} />在地图上重新描线</button> :
+      <div className="scale-drawing-actions">
+        <span>{editCoordinates.length < 2 ? '请在地图上点至少两个位置' : `${editCoordinates.length} 个节点待保存`}</span>
+        <button type="button" disabled={!editCoordinates.length}
+          onClick={() => onEditCoordinates(editCoordinates.slice(0, -1))}><RotateCcw size={13} />撤销点</button>
+        <button type="button" onClick={() => onEditCoordinates(null)}><X size={13} />取消</button>
+      </div>}
+    <label htmlFor="field-surface">路面/地表</label>
+    <select id="field-surface" value={surfaceClass} onChange={(event) => setSurfaceClass(event.target.value)}>
+      <option value="">保持模型判断</option><option value="paved">铺装</option>
+      <option value="gravel">碎石</option><option value="dirt">泥土</option>
+      <option value="grass">草地</option><option value="impassable">不可通行</option>
+    </select>
+    <label>现场通行判断（点击循环：未知 → 可通行 → 不可通行）</label>
+    <div className="scale-passable-grid">{activityOptions.map((option) =>
+      <button type="button" key={option.value} className={passableBy.includes(option.value) ? 'is-active'
+        : notPassableBy.includes(option.value) ? 'is-blocked' : ''}
+        onClick={() => toggleActivity(option.value)}>
+        {passableBy.includes(option.value) ? '✓ ' : notPassableBy.includes(option.value) ? '× ' : '— '}
+        {option.label}</button>)}</div>
+    <label htmlFor="field-obstacle">障碍</label>
+    <input id="field-obstacle" value={obstacle} maxLength={500} placeholder="闸门、塌方、积水、施工…"
+      onChange={(event) => setObstacle(event.target.value)} />
+    <label htmlFor="field-note">现场备注</label>
+    <textarea id="field-note" value={note} maxLength={1000} placeholder="记录季节、天气与判断依据"
+      onChange={(event) => setNote(event.target.value)} />
+    <label htmlFor="field-evidence">照片或证据链接</label>
+    <input id="field-evidence" type="url" value={evidenceUrl} placeholder="https://…"
+      onChange={(event) => setEvidenceUrl(event.target.value)} />
+    <label>现场位置</label>
+    <button type="button" className="scale-editor-button" onClick={() => {
+      if (!navigator.geolocation) { setLocationMessage('当前设备不支持定位'); return; }
+      setLocationMessage('正在读取设备定位…');
+      navigator.geolocation.getCurrentPosition((position) => {
+        setFieldLocation({ point: { type: 'Point', coordinates: [
+          position.coords.longitude, position.coords.latitude,
+        ] }, accuracy: position.coords.accuracy });
+        setLocationMessage(`已记录现场位置，精度约 ${Math.round(position.coords.accuracy)} m`);
+      }, (error) => setLocationMessage(`定位失败：${error.message}`), {
+        enableHighAccuracy: true, timeout: 15_000, maximumAge: 30_000,
+      });
+    }}><Map size={14} />{fieldLocation ? '重新获取现场位置' : '使用当前设备定位'}</button>
+    {locationMessage && <p className="scale-feedback-message">{locationMessage}</p>}
+    <label htmlFor="gps-observer-id">GPS 采集人标识</label>
+    <input id="gps-observer-id" value={gpsObserverId} maxLength={200}
+      placeholder="用于独立支持计数；留空则为匿名"
+      onChange={(event) => setGpsObserverId(event.target.value)} />
+    <small className="scale-private-hint">标识保持私有；所有匿名轨迹合计最多只算一个支持。</small>
+    <label className="scale-editor-button">上传 GPS/GPX 轨迹
+      <input type="file" accept=".geojson,.json,.gpx,application/geo+json" hidden disabled={!analysisReady}
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file) void onUploadGps(file, String(feature.id), targetType, gpsObserverId);
+          event.currentTarget.value = '';
+        }} />
+    </label>
+    {gpsMessage && <p className="scale-feedback-message">{gpsMessage}</p>}
+    <label className="scale-visibility"><input type="checkbox" checked={visibility === 'public'}
+      onChange={(event) => setVisibility(event.target.checked ? 'public' : 'private')} />
+      允许公开聚合此条现场证据</label>
+    <button className="scale-run" type="submit" disabled={!analysisReady || !hasChanges || saving}>
+      {saving ? <Loader2 className="is-spinning" size={15} /> : <Check size={15} />}
+      {saving ? '保存中…' : '保存现场修订'}</button>
+    {message && <p className="scale-feedback-message">{message}</p>}
+  </form>;
 }
 
 function describeStage(stage: string, progress: number): { title: string; detail: string } {
@@ -312,6 +624,7 @@ function describeStage(stage: string, progress: number): { title: string; detail
     extracting_landscape_structure: { title: '正在发现景观廊道', detail: '组合耕地、林地、水体和季节稳定性。' },
     extracting_segment_features: { title: '正在生成路段特征', detail: '把多源数据对齐到每段道路。' },
     running_baseline_rules_v1_1: { title: '正在计算通行评分', detail: '生成活动适应性、风险和解释。' },
+    applying_reviewed_learning_model: { title: '正在应用现场学习模型', detail: '用通过独立复核的现场标签校正基线评分。' },
     serializing_geojson: { title: '正在整理地图结果', detail: '生成可交互道路、候选廊道和环线图层。' },
     result_cache_hit: { title: '正在读取缓存结果', detail: '相同分析已完成，正在快速载入。' },
   };
@@ -321,12 +634,32 @@ function describeStage(stage: string, progress: number): { title: string; detail
   };
 }
 
-function CandidateInspector({ properties, targetId, analysisReady, gpsMessage, onUpload }: {
+function EvidenceTimeline({ history }: { history: ScaleTargetHistory | null }) {
+  if (!history) return null;
+  const stateLabels: Record<string, string> = {
+    model_baseline: '模型基线', pending: '待独立复核', approved: '已批准', rejected: '已拒绝',
+    superseded: '已被新证据取代', verified: '已验证', evidence_conflict: '证据冲突',
+    human_supported: '人工支持', gps_supported: 'GPS 支持',
+  };
+  return <section className="scale-evidence-timeline">
+    <header><div><span className="scale-kicker">Evidence ledger</span><h3>世界版本</h3></div>
+      <code title={history.world_revision}>{history.world_revision.slice(7, 19)}</code></header>
+    <p>{history.summary.approved_count} 已批准 · {history.summary.pending_count} 待复核 · {
+      history.summary.conflict_count ?? 0} 冲突</p>
+    <ol>{history.events.slice(-6).map((event) => <li key={`${event.kind}:${event.event_id}`}>
+      <i className={`is-${event.state}`} />
+      <div><strong>{event.kind === 'model' ? '卫星与规则模型' : event.kind === 'gps_aggregate'
+        ? `GPS 聚合 · ${event.independent_support_count ?? 0} 个独立支持` : event.surface_class
+          ? `现场观察 · ${event.surface_class}` : '现场观察'}</strong>
+        <span>{stateLabels[event.state] ?? event.state}{event.geometry_corrected ? ' · 修正线形' : ''}{
+          event.location_recorded ? ' · 已记录私有定位' : ''}</span></div>
+      <time>{event.observed_at ? new Date(event.observed_at).toLocaleDateString('zh-CN') : '初始生成'}</time>
+    </li>)}</ol>
+  </section>;
+}
+
+function CandidateInspector({ properties }: {
   properties: ScaleCandidateProperties;
-  targetId: string;
-  analysisReady: boolean;
-  gpsMessage: string | null;
-  onUpload: (file: File, targetId: string) => Promise<void>;
 }) {
   return <>
     <span className="scale-kicker">Inferred corridor</span>
@@ -334,6 +667,10 @@ function CandidateInspector({ properties, targetId, analysisReady, gpsMessage, o
     <div className="scale-score"><strong>{Math.round(properties.confidence * 100)}</strong><span>候选置信度</span></div>
     <dl>
       <div><dt>验证状态</dt><dd>{properties.verification_state}</dd></div>
+      {properties.evidence_ledger_summary && <div><dt>证据账本</dt><dd>{
+        `${properties.evidence_ledger_summary.approved_count} / ${properties.evidence_ledger_summary.pending_count} / ${
+          properties.evidence_ledger_summary.rejected_count} · 冲突 ${
+          properties.evidence_ledger_summary.conflict_count ?? 0}`}</dd></div>}
       <div><dt>长度</dt><dd>{Math.round(properties.length_m)} m</dd></div>
       <div><dt>季节稳定性</dt><dd>{Math.round(properties.seasonal_stability * 100)}</dd></div>
       <div><dt>连接道路</dt><dd>{properties.connected_to.length}</dd></div>
@@ -341,16 +678,6 @@ function CandidateInspector({ properties, targetId, analysisReady, gpsMessage, o
     </dl>
     <div className="scale-evidence"><h3>生成与限制</h3><p>{properties.generation_method}</p>
       {properties.limitations.map((value) => <p key={value}>{value}</p>)}</div>
-    <label className="scale-run">
-      提交私有 GPS 轨迹
-      <input type="file" accept=".geojson,.json,.gpx,application/geo+json" hidden disabled={!analysisReady}
-        onChange={(event) => {
-          const file = event.target.files?.[0];
-          if (file) void onUpload(file, targetId);
-          event.currentTarget.value = '';
-        }} />
-    </label>
-    {gpsMessage && <p>{gpsMessage}</p>}
   </>;
 }
 
@@ -393,6 +720,9 @@ function RouteInspector({ properties, routeId, scenario, twinStage, onScenario, 
       <div><dt>风险</dt><dd>{Math.round(properties.risk_score * 100)}</dd></div>
       <div><dt>未验证占比</dt><dd>{Math.round(properties.inferred_share * 100)}%</dd></div>
       <div><dt>导航</dt><dd>{properties.navigable ? '可用' : '探索预览'}</dd></div>
+      {properties.evidence_ledger_summary && <div><dt>证据账本</dt><dd>{
+        `${properties.evidence_ledger_summary.approved_count} 已批准 · ${
+          properties.evidence_ledger_summary.pending_count} 待复核`}</dd></div>}
     </dl>
     <div className="scale-evidence"><h3>推荐依据</h3>
       {properties.explanations.map((value) => <p key={value}>{value}</p>)}</div>

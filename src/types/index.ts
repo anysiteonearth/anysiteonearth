@@ -59,6 +59,68 @@ export interface ScaleEvidence {
   native_resolution_m?: number | null;
   license: string;
   quality: number;
+  feedback_id?: string;
+}
+
+export interface ScaleHumanObservation {
+  feedback_id: string;
+  revision: number;
+  observed_at: string;
+  visibility: 'private' | 'public';
+  exists?: boolean | null;
+  surface_class?: string | null;
+  passable_by: ScaleActivity[];
+  not_passable_by: ScaleActivity[];
+  obstacle?: string | null;
+  note?: string | null;
+  evidence_urls: string[];
+  geometry_corrected: boolean;
+  privacy: string;
+  field_location?: GeoJSON.Point | null;
+  location_accuracy_m?: number | null;
+  location_recorded: boolean;
+  review_state?: 'pending' | 'approved' | 'rejected';
+  reviewed_by?: string | null;
+}
+
+export interface ScaleEvidenceLedgerSummary {
+  approved_count: number;
+  pending_count: number;
+  rejected_count: number;
+  conflict_count?: number;
+  canonical_source: 'model' | 'pending_human_evidence' | 'approved_human_evidence';
+}
+
+export interface ScaleTargetHistoryEvent {
+  kind: 'model' | 'human_observation' | 'gps_aggregate';
+  event_id: string;
+  observed_at?: string | null;
+  state: string;
+  source: string;
+  exists?: boolean | null;
+  surface_class?: string | null;
+  passable_by?: ScaleActivity[];
+  not_passable_by?: ScaleActivity[];
+  geometry_corrected?: boolean;
+  location_recorded?: boolean;
+  obstacle_recorded?: boolean;
+  attachment_count?: number;
+  learning_eligible?: boolean;
+  independently_reviewed?: boolean;
+  independent_support_count?: number;
+  mean_distance_m?: number | null;
+  mean_coverage?: number;
+  privacy?: string;
+}
+
+export interface ScaleTargetHistory {
+  target_id: string;
+  world_revision: string;
+  ledger_version: string;
+  verification_state: string;
+  canonical_source: string;
+  summary: ScaleEvidenceLedgerSummary;
+  events: ScaleTargetHistoryEvent[];
 }
 
 export interface ScaleRoadProperties {
@@ -79,11 +141,22 @@ export interface ScaleRoadProperties {
   passenger_car_score: number;
   four_wheel_drive_score: number;
   confidence: number;
-  observation_state: 'observed' | 'inferred_unverified' | 'verified';
+  observation_state: 'observed' | 'inferred_unverified' | 'human_supported' | 'human_disputed' |
+    'evidence_conflict' | 'verified' | 'rejected';
   model_version: string;
   navigable: boolean;
   explanations: string[];
   evidence: ScaleEvidence[];
+  human_revision?: number;
+  human_observations?: ScaleHumanObservation[];
+  human_passable_by?: ScaleActivity[];
+  human_not_passable_by?: ScaleActivity[];
+  human_obstacle?: string | null;
+  model_geometry?: GeoJSON.Geometry;
+  human_verification_state?: string | null;
+  evidence_ledger_summary?: ScaleEvidenceLedgerSummary;
+  pending_evidence_count?: number;
+  rejected_evidence_count?: number;
 }
 
 export interface ScaleContextFeature {
@@ -142,13 +215,22 @@ export interface ScaleFeatureCollection {
   };
 }
 
+export type ScaleLearningTasks = ScaleGeoJsonLayer<ScaleRoadProperties & {
+  learning_priority: number;
+  learning_reasons: string[];
+  learning_activity: ScaleActivity;
+}> & { metadata: { activity: ScaleActivity; strategy: string; eligible_count: number;
+  selected_count: number } };
+
 export type ScaleSeason = 'winter' | 'spring' | 'summer' | 'autumn';
 
 export interface ScaleCandidateProperties {
   candidate_type: 'field_edge' | 'riparian' | 'forest_gap';
   confidence: number;
-  verification_state: 'inferred_unverified' | 'gps_supported' | 'verified' | 'rejected';
-  observation_state: 'inferred_unverified' | 'verified';
+  verification_state: 'inferred_unverified' | 'human_supported' | 'human_disputed' |
+    'evidence_conflict' | 'gps_supported' | 'verified' | 'rejected';
+  observation_state: 'inferred_unverified' | 'human_supported' | 'human_disputed' |
+    'evidence_conflict' | 'verified' | 'rejected';
   navigable: boolean;
   seasonal_stability: number;
   slope_max: number | null;
@@ -158,6 +240,16 @@ export interface ScaleCandidateProperties {
   gap_distance_m?: number | null;
   limitations: string[];
   evidence: ScaleEvidence[];
+  human_revision?: number;
+  human_observations?: ScaleHumanObservation[];
+  human_passable_by?: ScaleActivity[];
+  human_not_passable_by?: ScaleActivity[];
+  human_obstacle?: string | null;
+  model_geometry?: GeoJSON.Geometry;
+  human_verification_state?: string | null;
+  evidence_ledger_summary?: ScaleEvidenceLedgerSummary;
+  pending_evidence_count?: number;
+  rejected_evidence_count?: number;
 }
 
 export interface ScaleRouteProperties {
@@ -172,9 +264,16 @@ export interface ScaleRouteProperties {
   inferred_share: number;
   inferred_distance_m: number;
   navigable: boolean;
-  observation_state: 'observed' | 'inferred_unverified';
+  observation_state: 'observed' | 'inferred_unverified' | 'human_supported' | 'human_disputed' |
+    'evidence_conflict' | 'verified' | 'rejected';
   explanations: string[];
   evidence: ScaleEvidence[];
+  human_revision?: number;
+  human_observations?: ScaleHumanObservation[];
+  human_verification_state?: string | null;
+  evidence_ledger_summary?: ScaleEvidenceLedgerSummary;
+  pending_evidence_count?: number;
+  rejected_evidence_count?: number;
 }
 
 export interface ScaleGeoJsonLayer<T> {

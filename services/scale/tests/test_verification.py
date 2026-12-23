@@ -1,5 +1,5 @@
 from scale.verification import (
-    gps_evidence_summary, independent_support_count, match_trace, recalculate_target,
+    apply_human_feedback, gps_evidence_summary, independent_support_count, match_trace, recalculate_target,
     verification_state,
 )
 
@@ -40,6 +40,22 @@ def test_duplicate_anonymous_trace_is_not_independent_support():
     assert independent_support_count([trace, trace]) == 1
 
 
+def test_distinct_anonymous_geometry_cannot_impersonate_independent_observers():
+    first = {"mean_distance_m": 5, "coverage": 0.9, "geometry": TARGET}
+    second = first | {"geometry": {"type": "LineString", "coordinates": [
+        [111.82001, 27.59001], [111.82501, 27.59001]]}}
+    assert independent_support_count([first, second]) == 1
+    assert independent_support_count([
+        first | {"observer_id": "Collector-A"},
+        second | {"observer_id": " collector-a "},
+    ]) == 1
+    assert independent_support_count([
+        first | {"observer_id": "collector-a"},
+        second | {"observer_id": "collector-b"},
+    ]) == 2
+    assert independent_support_count([first, second | {"observer_id": "collector-a"}]) == 1
+
+
 def test_gps_aggregate_exposes_evidence_not_raw_geometry():
     traces = [
         {"mean_distance_m": 5, "coverage": 0.9, "geometry": TARGET,
@@ -58,3 +74,23 @@ def test_gps_aggregate_exposes_evidence_not_raw_geometry():
     props = value["layers"]["candidate_corridors"]["features"][0]["properties"]
     assert props["verification_state"] == "verified"
     assert props["evidence"][-1]["source"] == "private GPS trace aggregation"
+
+
+def test_human_feedback_preserves_model_geometry_and_appends_revisions():
+    target = result()["layers"]["candidate_corridors"]["features"][0]
+    original = target["geometry"]
+    feedback = {
+        "exists": True, "correction_geometry": {"type": "LineString", "coordinates": [
+            [111.8001, 27.6001], [111.8102, 27.6102], [111.8203, 27.6203]]},
+        "surface_class": "dirt", "passable_by": ["hiking"], "obstacle": None,
+        "note": "field checked", "evidence_urls": ["https://example.test/photo.jpg"],
+        "observed_at": "2026-08-11T10:00:00+08:00", "visibility": "private",
+    }
+    revision, state = apply_human_feedback(target, feedback, "feedback:1")
+    assert (revision, state) == (1, "human_supported")
+    assert target["properties"]["model_geometry"] == original
+    assert target["properties"]["human_observations"][0]["geometry_corrected"] is True
+    assert target["properties"]["human_observations"][0]["evidence_urls"] == []
+    revision, _ = apply_human_feedback(target, feedback | {"correction_geometry": None}, "feedback:2")
+    assert revision == 2
+    assert len(target["properties"]["human_observations"]) == 2
