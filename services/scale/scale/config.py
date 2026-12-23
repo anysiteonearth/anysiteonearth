@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     twin_preview_seconds: int = 18
     scene_asset_dir: Path = Path("/var/cache/scale/scenes")
     scene_max_side_km: float = 1.5
+    scene_max_buildings: int = 1500
     scene_gpu_enabled: bool = False
     scene_gpu_command: str = ""
     scene_generation_base_url: str = ""

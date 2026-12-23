@@ -187,9 +187,23 @@ detects the resolved candidate path and hot reloads in either direction without 
 
 `POST /v1/scenes` creates a private, asynchronous 1×1 km `SiteScene`. The response
 contains a view token for share links and a separate edit token that is returned only
-once. The compiler samples AWS Terrarium DEM tiles in metres, creates a deterministic southern
-China rural semantic layout, and writes a genuine 3DGS PLY with stable Gaussian group
-ranges. `/studio` renders that asset with the self-hosted SuperSplat Viewer.
+once. The compiler writes a genuine 3DGS PLY with stable Gaussian group ranges, which
+`/studio` renders with the self-hosted SuperSplat Viewer. It keeps two layers apart:
+
+- **Observed, visible by default.** Relief is interpolated from AWS Terrarium DEM tiles
+  (about 30 m native), coloured from Esri imagery at about 5 m (`standard`) or 10 m
+  (`draft`). Buildings follow OpenStreetMap footprints; `provenance.height` tells tagged
+  heights from the 6 m default. At most `SCALE_SCENE_MAX_BUILDINGS` (1500) are drawn.
+- **Inferred, hidden by default.** Regional-prior vegetation, plus random buildings only
+  where OpenStreetMap returned none. Toggle it with a `set_visibility` operation.
+
+Missing data is reported, not filled in: `no_records` and `unavailable` are different
+building states, a scene without any elevation fails with the retryable
+`DEM_UNAVAILABLE`, and an unknown imagery date is `null`. See `sources` and `warnings`
+in the manifest.
+
+`GET /readyz` returns 503 when the database is unreachable; `/healthz` stays a plain
+liveness check. Point the readiness probe at `/readyz` once this version is deployed.
 
 Poll `GET /v1/scenes/{id}?view_token=...`, then fetch
 `GET /v1/scenes/{id}/result?view_token=...`. Save object transforms, visibility and

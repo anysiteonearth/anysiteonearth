@@ -4,9 +4,19 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from scale.api import app, get_repository, settings
+import httpx
+import math
+import pytest
+import respx
+
+from scale.buildings import building_height, parse_buildings
 from scale.config import Settings
-from scale.scene import SiteSceneCompiler, apply_operations, rewrite_gaussian_ply
+from scale.scene import (
+    SceneError, SiteSceneCompiler, apply_operations, fill_grid, imagery_date,
+    read_gaussian_ply, rewrite_gaussian_ply, sample_grid, satellite_export_url,
+)
 from scale.schemas import SceneCreate
+from scale.sources import OSMSource, SourceError
 from scale.storage import MemoryRepository
 
 
@@ -23,8 +33,23 @@ class StubDem:
 
 
 class StubSatellite:
-    def sample(self, url, size):
-        return [(60, 100, 45)] * (size * size)
+    def sample(self, url, columns, rows):
+        return [(60, 100, 45)] * (columns * rows)
+
+
+class StubDates:
+    def fetch(self, center):
+        return "2025-03-14"
+
+
+class StubBuildings:
+    def __init__(self, payload=None, error=None, limit=1500):
+        self.payload, self.error, self.limit = payload or {"elements": []}, error, limit
+
+    def fetch(self, bbox, extent):
+        if self.error:
+            raise self.error
+        return parse_buildings(self.payload, bbox, extent, self.limit)
 
 
 class StubProfile:
@@ -37,6 +62,8 @@ def stub_compiler(tmp_path):
     compiler = SiteSceneCompiler(Settings(scene_asset_dir=tmp_path, cache_dir=tmp_path))
     compiler.dem = StubDem()
     compiler.satellite = StubSatellite()
+    compiler.imagery_dates = StubDates()
+    compiler.buildings = StubBuildings()
     compiler.profile_provider = StubProfile()
     return compiler
 
@@ -48,7 +75,8 @@ def test_scene_compiler_writes_real_gaussian_ply(tmp_path):
     result = compiler.compile(scene_id, scene_request(), lambda stage, value: stages.append((stage, value)))
     manifest = result["manifest"]
     ply = tmp_path / str(scene_id) / "scene.ply"
-    assert ply.read_text().startswith("ply\nformat ascii 1.0")
+    assert ply.read_bytes().startswith(b"ply\nformat binary_little_endian 1.0\n")
+    assert len(read_gaussian_ply(ply)) == manifest["gaussian"]["count"]
     assert manifest["gaussian"]["primary_visual"] is True
     assert manifest["gaussian"]["count"] > 1000
     assert manifest["elevation"]["min_m"] == 100
@@ -68,7 +96,17 @@ def test_gaussian_revision_moves_and_hides_selected_group(tmp_path):
                          previous, current, [operation])
     assert current["revision"] == 1
     assert current["objects"][0]["visible"] is False
-    assert " -20 " in destination.read_text()
+    start, end = next(item for item in previous["gaussian"]["groups"]
+                      if item["id"] == target["id"])["range"]
+    assert set(read_gaussian_ply(destination)[start:end, 9]) == {-20}
+
+
+def test_ascii_scenes_from_earlier_versions_can_still_be_revised(tmp_path):
+    path = tmp_path / "old.ply"
+    row = [1, 2, 3, 0, 1, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0]
+    path.write_text("ply\nformat ascii 1.0\nelement vertex 1\nend_header\n"
+                    + " ".join(map(str, row)) + "\n")
+    assert read_gaussian_ply(path).tolist() == [row]
 
 
 def test_scene_api_tokens_and_revision(tmp_path, monkeypatch):
@@ -101,4 +139,166 @@ def test_scene_api_tokens_and_revision(tmp_path, monkeypatch):
             "base_revision": 0, "operations": [operation]},
             headers={"X-Scene-Edit-Token": credentials["edit_token"]})
         assert conflict.status_code == 409
+    app.dependency_overrides.clear()
+
+
+def way(west, south, east, north, osm_id=1, **tags):
+    corners = [(west, south), (east, south), (east, north), (west, north), (west, south)]
+    return {"type": "way", "id": osm_id, "tags": {"building": "yes", **tags},
+            "geometry": [{"lon": lon, "lat": lat} for lon, lat in corners]}
+
+
+def compile_with(tmp_path, elements=None, error=None, limit=1500):
+    compiler = stub_compiler(tmp_path)
+    compiler.buildings = StubBuildings({"elements": elements or []}, error, limit)
+    return compiler.compile(uuid4(), scene_request(), lambda *_: None)["manifest"]
+
+
+def ply_rows(tmp_path, manifest):
+    return read_gaussian_ply(tmp_path / manifest["scene_id"] / "scene.ply")
+
+
+def source(manifest, name):
+    return next(item for item in manifest["sources"] if item["name"] == name)
+
+
+def test_mapped_building_is_placed_at_its_real_position(tmp_path):
+    # North-east quarter of the site: x is positive, z (south) is negative.
+    manifest = compile_with(tmp_path, [way(111.8280, 27.5980, 111.8282, 27.5981, height="30 m")])
+    building = next(item for item in manifest["objects"] if item["kind"] == "building")
+    assert building["id"] == "building:osm:way/1"
+    assert building["height_m"] == 30
+    assert building["provenance"]["state"] == "observed"
+    assert building["provenance"]["height"] == "osm_height"
+    group = next(item for item in manifest["gaussian"]["groups"] if item["id"] == building["id"])
+    rows = ply_rows(tmp_path, manifest)[slice(*group["range"])]
+    width, depth = manifest["extent_m"]["width"], manifest["extent_m"]["height"]
+    expected_x = (111.8281 - 111.8260) / (111.8311 - 111.8209) * width
+    expected_z = (27.5960 - 27.59805) / (27.6005 - 27.5915) * depth
+    assert (min(r[0] for r in rows) + max(r[0] for r in rows)) / 2 == pytest.approx(expected_x, abs=.5)
+    assert (min(r[2] for r in rows) + max(r[2] for r in rows)) / 2 == pytest.approx(expected_z, abs=.5)
+    assert max(r[1] for r in rows) - building["transform"]["position"][1] == pytest.approx(30, abs=.1)
+
+
+def test_only_priors_are_hidden_and_mapped_sites_get_no_random_buildings(tmp_path):
+    manifest = compile_with(tmp_path, [way(111.8280, 27.5980, 111.8282, 27.5981)])
+    assert [item["id"] for item in manifest["objects"] if item["kind"] == "building"] == [
+        "building:osm:way/1"]
+    rows = ply_rows(tmp_path, manifest)
+    for group in manifest["gaussian"]["groups"]:
+        observed = group["provenance"] == "observed"
+        assert group["visible"] is observed
+        assert {row[9] for row in rows[slice(*group["range"])]} == ({4.0} if observed else {-20.0})
+
+
+def test_missing_records_and_failed_source_are_distinguished(tmp_path):
+    empty = compile_with(tmp_path)
+    failed = compile_with(tmp_path, error=SourceError("OSM_UNAVAILABLE", "mirrors failed"))
+    assert source(empty, "OpenStreetMap buildings")["state"] == "no_records"
+    assert source(failed, "OpenStreetMap buildings")["state"] == "unavailable"
+    assert [item["code"] for item in failed["warnings"]] == ["OSM_UNAVAILABLE"]
+    for manifest in (empty, failed):
+        assert not any(item["visible"] for item in manifest["objects"])
+
+
+def test_dem_failure_is_retryable_and_partial_coverage_is_reported(tmp_path):
+    compiler = stub_compiler(tmp_path)
+    compiler.dem.elevation_profile = lambda bbox, points: [None] * len(points)
+    with pytest.raises(SceneError) as caught:
+        compiler.compile(uuid4(), scene_request(), lambda *_: None)
+    assert (caught.value.code, caught.value.retryable) == ("DEM_UNAVAILABLE", True)
+
+    compiler.dem.elevation_profile = lambda bbox, points: [
+        None if index % 4 == 0 else 100.0 for index in range(len(points))]
+    manifest = compiler.compile(uuid4(), scene_request(), lambda *_: None)["manifest"]
+    assert manifest["gaussian"]["groups"][0]["provenance"] == "partially_observed"
+    assert manifest["elevation"]["observed_fraction"] == pytest.approx(.75, abs=.01)
+    assert manifest["warnings"][0]["code"] == "DEM_PARTIAL_COVERAGE"
+
+
+def test_grid_helpers_use_nearest_sample_and_bilinear_height():
+    values, observed = fill_grid([10.0, None, None, 40.0], 2)
+    assert (values, observed) == ([10.0, 10.0, 10.0, 40.0], .5)
+    assert sample_grid([0, 10, 0, 10], 2, (100, 100), 0, 0) == pytest.approx(5)
+
+
+def test_inferred_layer_can_be_shown_and_hidden_again(tmp_path):
+    previous = compile_with(tmp_path)
+    ids = [item["id"] for item in previous["objects"]]
+    folder = tmp_path / previous["scene_id"]
+    first = next(item for item in previous["gaussian"]["groups"] if item["id"] == ids[0])
+    opacity = []
+    for revision, visible in ((1, True), (2, False), (3, True)):
+        operation = {"type": "set_visibility", "target_ids": ids, "payload": {"visible": visible}}
+        current = apply_operations(previous, [operation], revision)
+        name = previous["gaussian"]["asset"].rsplit("/", 1)[-1]
+        rewrite_gaussian_ply(folder / name, folder / f"scene-r{revision}.ply", previous, current,
+                             [operation])
+        opacity.append(read_gaussian_ply(folder / f"scene-r{revision}.ply")[first["range"][0], 9])
+        previous = current
+    assert opacity == [4, -20, 4]
+
+
+def test_rotating_a_building_keeps_walls_aligned_with_their_edges(tmp_path):
+    previous = compile_with(tmp_path, [way(111.8258, 27.5959, 111.8262, 27.5961)])
+    target = next(item for item in previous["objects"] if item["kind"] == "building")
+    transform = {**target["transform"], "rotation": [0, 30, 0]}
+    operation = {"type": "transform_group", "target_ids": [target["id"]], "payload": transform}
+    current = apply_operations(previous, [operation], 1)
+    folder = tmp_path / previous["scene_id"]
+    rewrite_gaussian_ply(folder / "scene.ply", folder / "r1.ply", previous, current, [operation])
+    group = next(item for item in previous["gaussian"]["groups"] if item["id"] == target["id"])
+    start = group["range"][0]
+    first, second = read_gaussian_ply(folder / "r1.ply")[start:start + 2]
+    edge = math.atan2(second[2] - first[2], second[0] - first[0])
+    turn = 2 * math.atan2(first[15], first[13])
+    assert math.sin(edge + turn) == pytest.approx(0, abs=1e-4)
+
+
+def test_footprint_parsing_clips_ranks_and_reads_heights():
+    bbox = scene_request().bbox
+    courtyard = {"type": "relation", "id": 9, "tags": {"building": "yes"}, "members": [
+        {"type": "way", "role": "outer", "geometry": way(111.8250, 27.5950, 111.8270, 27.5970)["geometry"]},
+        {"type": "way", "role": "inner", "geometry": way(111.8255, 27.5955, 111.8265, 27.5965)["geometry"]}]}
+    elements = [way(111.8200, 27.5950, 111.8219, 27.5960, 1), way(111.8280, 27.5980, 111.8281, 27.5981, 2),
+                way(111.8290, 27.5980, 111.8291, 27.5981, 3, building="no"), courtyard]
+    result = parse_buildings({"elements": elements}, bbox, (1000, 1000), 2)
+    assert (result.mapped_count, result.omitted_count) == (3, 1)
+    assert result.buildings[0].osm_id == "relation/9"
+    assert len(result.buildings[0].footprint.interiors) == 1
+    assert result.buildings[1].footprint.bounds[0] == pytest.approx(-500)
+    assert building_height({"height": "100 ft"}) == (pytest.approx(30.48), "osm_height")
+    assert building_height({"building:levels": "10"}) == (32, "osm_levels")
+    assert building_height({"height": "tall"}) == (6, "assumed_default")
+
+
+@respx.mock
+def test_overpass_timeout_reported_as_success_is_not_treated_as_empty(tmp_path):
+    respx.post("https://overpass.test/").mock(return_value=httpx.Response(200, json={
+        "elements": [], "remark": "runtime error: Query timed out"}))
+    with pytest.raises(SourceError):
+        OSMSource(["https://overpass.test/"], 1, 10, tmp_path, 0)._fetch_payload("query")
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_imagery_date_and_export_aspect():
+    assert imagery_date({"results": [{"attributes": {"DATE (YYYYMMDD)": "20240307"}}]}) == "2024-03-07"
+    assert imagery_date({"results": [{"attributes": {"DATE (YYYYMMDD)": "Null"}}]}) is None
+    url = satellite_export_url({"west": 0, "east": .02, "south": 0, "north": .01})
+    assert "size=1024,512" in url
+
+
+def test_readiness_reports_database_failure():
+    class Broken(MemoryRepository):
+        def check(self):
+            raise httpx.ConnectError("no route")
+
+    with TestClient(app) as client:
+        app.dependency_overrides[get_repository] = MemoryRepository
+        assert client.get("/readyz").status_code == 200
+        app.dependency_overrides[get_repository] = Broken
+        response = client.get("/readyz")
+        assert response.status_code == 503
+        assert "no route" not in response.text
+        assert client.get("/healthz").status_code == 200
     app.dependency_overrides.clear()

@@ -26,6 +26,7 @@ def token_hash(token: str) -> str:
 
 
 class Repository(Protocol):
+    def check(self) -> None: ...
     def create_analysis(self, request: AnalysisCreate) -> dict[str, Any]: ...
     def get_analysis(self, analysis_id: UUID) -> dict[str, Any] | None: ...
     def claim_analysis(self) -> dict[str, Any] | None: ...
@@ -78,6 +79,9 @@ class MemoryRepository:
         self.scenes: dict[UUID, dict[str, Any]] = {}
         self.scene_revisions: dict[UUID, list[dict[str, Any]]] = {}
         self.lock = threading.Lock()
+
+    def check(self) -> None:
+        return None
 
     def create_analysis(self, request: AnalysisCreate) -> dict[str, Any]:
         analysis_id = uuid4()
@@ -363,6 +367,10 @@ class MemoryRepository:
 class PostgresRepository:
     def __init__(self, database_url: str) -> None:
         self.pool = ConnectionPool(database_url, kwargs={"row_factory": dict_row})
+
+    def check(self) -> None:
+        with self.pool.connection(timeout=3) as connection:
+            connection.execute("SELECT 1")
 
     def create_analysis(self, request: AnalysisCreate) -> dict[str, Any]:
         analysis_id = uuid4()
@@ -751,6 +759,10 @@ class PostgrestRepository:
         self.jwt_secret = jwt_secret.encode()
         self.role = role
         self.client = httpx.Client(timeout=30)
+
+    def check(self) -> None:
+        self.client.get(f"{self.base_url}/analyses", headers=self._headers(),
+                        params={"select": "id", "limit": "1"}, timeout=3).raise_for_status()
 
     def _request_with_retry(
         self,

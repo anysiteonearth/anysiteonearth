@@ -341,8 +341,10 @@ export interface SiteSceneObject {
   };
   visible: boolean;
   appearance?: { opacity?: number };
+  height_m?: number;
   provenance: {
     geometry: string;
+    height?: 'osm_height' | 'osm_levels' | 'assumed_default';
     appearance: string;
     state: 'observed' | 'inferred' | 'simulated' | string;
     confidence: number;
@@ -371,7 +373,11 @@ export interface SiteSceneManifest {
   environment: { season: string; weather: string; time_of_day: number };
   capabilities: { manual_gaussian_edit: boolean; ai_gaussian_edit: boolean;
     capture_reconstruction: boolean };
-  sources: Array<{ name: string; state: string; quality?: number }>;
+  sources: Array<{ name: string; state: string; quality?: number;
+    captured_at?: string | null; native_resolution_m?: number; display_resolution_m?: number;
+    observed_fraction?: number; mapped_count?: number; shown_count?: number;
+    visible_by_default?: boolean }>;
+  warnings?: Array<{ code: string; message: string; retryable: boolean }>;
 }
 
 export interface SiteSceneResult {

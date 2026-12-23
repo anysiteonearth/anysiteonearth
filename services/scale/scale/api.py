@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import logging
 import json
 import secrets
 from threading import Event, Thread
@@ -102,6 +103,7 @@ async def lifespan(_: FastAPI):
     stop_worker.set()
 
 
+logger = logging.getLogger(__name__)
 app = FastAPI(title="Anysite Scale", version="1.6.0", lifespan=lifespan)
 app.add_middleware(StripPublicPrefixMiddleware)
 app.add_middleware(
@@ -188,6 +190,18 @@ async def upstream_storage_error_handler(_: Request, error: httpx.HTTPError) -> 
 @app.get("/healthz")
 def health() -> dict[str, str]:
     return {"status": "ok", "version": "1.6.0"}
+
+
+@app.get("/readyz")
+def ready(storage: Repository = Depends(get_repository)) -> dict[str, str]:
+    try:
+        storage.check()
+    except Exception as error:
+        logger.warning("Database readiness check failed: %s", type(error).__name__)
+        raise HTTPException(503, detail={"code": "DATABASE_UNAVAILABLE",
+            "message": "The scene database is unavailable", "retryable": True,
+            "details": {}}) from error
+    return {"status": "ready"}
 
 
 @app.post("/v1/analyses", response_model=AnalysisAccepted, status_code=202)

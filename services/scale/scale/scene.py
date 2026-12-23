@@ -11,14 +11,22 @@ from typing import Any, Callable
 from uuid import UUID
 
 import httpx
+import numpy as np
 from PIL import Image
+from shapely.geometry import Point
+from shapely.strtree import STRtree
 
+from .buildings import Building, BuildingSet, OsmBuildingSource, footprint_samples
 from .config import Settings
 from .schemas import SceneCreate
-from .sources import SourceError
+from .sources import OSMSource, SourceError
 
 
 SH_C0 = 0.28209479177387814
+VISIBLE_OPACITY_LOGIT = 4.0
+HIDDEN_OPACITY_LOGIT = -20.0
+# Colour follows ~1 m imagery; relief stays interpolated from the ~30 m DEM.
+SURFACE_SPACING_M = {"draft": 10.0, "standard": 5.0}
 
 
 class SceneError(RuntimeError):
@@ -28,14 +36,13 @@ class SceneError(RuntimeError):
 
 
 class SiteSceneCompiler:
-    """Compile a deterministic, editable Gaussian-first geographic scene.
+    """Compile an editable Gaussian scene that keeps observation and inference apart.
 
-    The first production slice creates genuine 3DGS PLY assets from observed DEM and
-    deterministic regional priors. GPU providers can replace or refine these grouped
-    splats later without changing the manifest contract.
+    Terrain and OpenStreetMap buildings form the observed layer. Regional priors only
+    populate the inferred layer, which is written to the asset but hidden by default.
     """
 
-    version = "site_scene_0.1"
+    version = "site_scene_0.2"
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -43,6 +50,11 @@ class SiteSceneCompiler:
         # The existing Scale analysis pipeline continues to use Copernicus GLO-30 on Linux.
         self.dem = TerrariumDemSource(settings.request_timeout_seconds)
         self.satellite = SatelliteSampler(settings.request_timeout_seconds)
+        self.imagery_dates = ImageryDateSource(settings.request_timeout_seconds)
+        self.buildings = OsmBuildingSource(OSMSource(
+            settings.overpass_endpoints, settings.request_timeout_seconds, settings.max_segments,
+            settings.cache_dir / "osm", settings.overpass_retries,
+            settings.overpass_cache_ttl_hours), settings.scene_max_buildings)
         self.profile_provider = RegionProfileProvider(settings)
         settings.scene_asset_dir.mkdir(parents=True, exist_ok=True)
 
@@ -53,57 +65,99 @@ class SiteSceneCompiler:
         points, center = geographic_grid(request, grid_size)
         try:
             values = self.dem.elevation_profile(request.bbox, points)
-        except SourceError:
-            values = [None] * len(points)
-        elevations, dem_observed = fill_grid(values)
+        except SourceError as error:
+            raise SceneError("DEM_UNAVAILABLE", str(error), True) from error
+        elevations, observed_fraction = fill_grid(values, grid_size)
+        terrain_state = "observed" if observed_fraction == 1 else "partially_observed"
+        terrain_confidence = round(.82 * observed_fraction, 2)
+        warnings: list[dict[str, Any]] = []
+        if observed_fraction < 1:
+            warnings.append({"code": "DEM_PARTIAL_COVERAGE", "retryable": True,
+                "message": f"{1 - observed_fraction:.0%} of elevation samples were missing "
+                           "and copied from the nearest valid sample"})
+
+        progress("acquiring_osm_buildings", 26)
+        extent = local_extent_m(request)
+        try:
+            mapped = self.buildings.fetch(request.bbox, extent)
+            building_state = "observed" if mapped.buildings else "no_records"
+        except SourceError as error:
+            mapped, building_state = BuildingSet(), "unavailable"
+            warnings.append({"code": error.code, "message": str(error), "retryable": error.retryable})
+        if mapped.omitted_count:
+            warnings.append({"code": "BUILDING_LIMIT", "retryable": False,
+                "message": f"{mapped.omitted_count} smaller buildings were omitted"})
 
         progress("classifying_regional_archetype", 34)
         rng = random.Random(request.seed)
-        extent = local_extent_m(request)
         gaussians: list[dict[str, Any]] = []
         groups: list[dict[str, Any]] = []
 
         bbox = request.bbox.model_dump()
-        satellite_url = (
-            "https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/export"
-            f"?bbox={bbox['west']},{bbox['south']},{bbox['east']},{bbox['north']}"
-            "&size=1024,1024&bboxSR=4326&imageSR=4326&format=jpg&f=image"
-        )
-        satellite_colors = self.satellite.sample(satellite_url, grid_size)
+        satellite_url = satellite_export_url(bbox)
+        spacing = SURFACE_SPACING_M[request.quality.value]
+        columns, rows = (max(2, round(side / spacing) + 1) for side in extent)
+        satellite_colors = self.satellite.sample(satellite_url, columns, rows)
+        captured_at = self.imagery_dates.fetch(center) if satellite_colors else None
+        if not satellite_colors:
+            warnings.append({"code": "IMAGERY_UNAVAILABLE", "retryable": True,
+                "message": "Satellite imagery is unavailable; terrain uses a seasonal placeholder colour"})
         profile = self.profile_provider.classify(request, satellite_url)
 
         progress("compiling_gaussian_terrain", 48)
-        start = len(gaussians)
-        terrain_splats(gaussians, elevations, grid_size, extent, request.season, rng,
+        terrain_splats(gaussians, elevations, grid_size, extent, request.season, columns, rows,
                        satellite_colors)
-        groups.append(group("terrain", "terrain", start, len(gaussians),
-                            "observed" if dem_observed else "simulated", 0.82 if dem_observed else 0.2))
+        groups.append(group("terrain", "terrain", 0, len(gaussians), terrain_state,
+                            terrain_confidence))
 
         progress("placing_semantic_splats", 63)
-        objects = []
-        building_count = max(4, min(40, int(profile.get("building_count", 12))))
+        objects: list[dict[str, Any]] = []
+
+        def add_object(object_id: str, kind: str, start: int, position: tuple[float, float, float],
+                       provenance: dict[str, Any], **details: Any) -> None:
+            visible = provenance["state"] == "observed"
+            for item in gaussians[start:]:
+                item["visible"] = visible
+            groups.append(group(object_id, kind, start, len(gaussians), provenance["state"],
+                                provenance["confidence"], visible))
+            objects.append({
+                "id": object_id, "kind": kind, "group_id": object_id,
+                "transform": {"position": [round(value, 2) for value in position],
+                              "rotation": [0, 0, 0], "scale": [1, 1, 1]},
+                "visible": visible, "provenance": provenance, **details,
+            })
+
+        for building in mapped.buildings:
+            start = len(gaussians)
+            position = mapped_building_splats(gaussians, building, elevations, grid_size, extent)
+            assumed = building.height_source == "assumed_default"
+            add_object(f"building:osm:{building.osm_id}", "building", start, position, {
+                "geometry": "osm_footprint", "height": building.height_source,
+                "appearance": "generated", "state": "observed",
+                "confidence": .6 if assumed else .8,
+            }, height_m=round(building.height_m, 1))
+
+        # Regional priors never stand in for observations: they stay hidden until asked for.
+        prior_buildings = 0 if mapped.buildings else max(4, min(40, int(profile.get("building_count", 12))))
         vegetation_count = max(12, min(120, int(profile.get("vegetation_clusters", 34))))
-        for index in range(building_count + vegetation_count):
+        footprints = [building.footprint for building in mapped.buildings]
+        index_tree = STRtree(footprints)
+        for index in range(prior_buildings + vegetation_count):
             x = rng.uniform(-extent[0] * .44, extent[0] * .44)
             z = rng.uniform(-extent[1] * .44, extent[1] * .44)
+            if len(index_tree.query(Point(x, z), predicate="intersects")):
+                continue
             y = sample_grid(elevations, grid_size, extent, x, z)
-            kind = "building" if index < building_count else "vegetation"
-            kind_index = index if kind == "building" else index - building_count
-            object_id = f"{kind}:{kind_index}"
+            kind = "building" if index < prior_buildings else "vegetation"
+            kind_index = index if kind == "building" else index - prior_buildings
             start = len(gaussians)
             if kind == "building":
                 building_splats(gaussians, x, y, z, rng)
             else:
                 tree_splats(gaussians, x, y, z, rng, request.season)
-            groups.append(group(object_id, kind, start, len(gaussians), "inferred", .42))
-            objects.append({
-                "id": object_id, "kind": kind, "group_id": object_id,
-                "transform": {"position": [round(x, 2), round(y, 2), round(z, 2)],
-                              "rotation": [0, 0, 0], "scale": [1, 1, 1]},
-                "visible": True,
-                "provenance": {"geometry": "regional_prior", "appearance": "generated",
-                               "state": "inferred", "confidence": .42},
-            })
+            add_object(f"{kind}:{kind_index}", kind, start, (x, y, z), {
+                "geometry": "regional_prior", "appearance": "generated",
+                "state": "inferred", "confidence": .42})
 
         progress("encoding_gaussian_assets", 78)
         asset_dir = self.settings.scene_asset_dir / str(scene_id)
@@ -118,7 +172,8 @@ class SiteSceneCompiler:
             "extent": bbox, "extent_m": {"width": round(extent[0], 2), "height": round(extent[1], 2)},
             "seed": request.seed, "season": request.season, "archetype": request.archetype,
             "region_profile": profile,
-            "elevation": {"min_m": round(min(elevations), 2), "max_m": round(max(elevations), 2),
+            "elevation": {"observed_fraction": round(observed_fraction, 4),
+                          "min_m": round(min(elevations), 2), "max_m": round(max(elevations), 2),
                           "grid_size": grid_size, "values_m": [round(value, 2) for value in elevations]},
             "gaussian": {
                 "primary_visual": True, "format": "3dgs-ply", "asset": f"/v1/scenes/{scene_id}/assets/scene.ply",
@@ -131,13 +186,19 @@ class SiteSceneCompiler:
             "environment": {"season": request.season, "weather": "clear", "time_of_day": 15},
             "sources": [
                 {"name": getattr(self.dem, "name", "Digital elevation model"),
-                 "state": "observed" if dem_observed else "unavailable",
-                 "native_resolution_m": 30, "quality": .82 if dem_observed else 0},
+                 "state": terrain_state, "native_resolution_m": 30, "quality": terrain_confidence,
+                 "observed_fraction": round(observed_fraction, 4), "captured_at": None},
                 {"name": "ESRI World Imagery",
                  "state": "observed_satellite" if satellite_colors else "unavailable",
-                 "url": satellite_url},
-                {"name": "south_china_rural_v1", "state": "simulated_visualization", "quality": .42},
+                 "url": satellite_url, "display_resolution_m": spacing,
+                 "captured_at": captured_at},
+                {"name": "OpenStreetMap buildings", "state": building_state,
+                 "license": "ODbL 1.0", "mapped_count": mapped.mapped_count,
+                 "shown_count": len(mapped.buildings), "captured_at": None},
+                {"name": "south_china_rural_v1", "state": "inferred",
+                 "quality": .42, "visible_by_default": False},
             ],
+            "warnings": warnings,
             "capabilities": {"manual_gaussian_edit": True,
                              "ai_gaussian_edit": self.settings.scene_gpu_enabled,
                              "capture_reconstruction": self.settings.scene_gpu_enabled},
@@ -155,14 +216,60 @@ class SatelliteSampler:
     def __init__(self, timeout_seconds: float) -> None:
         self.timeout_seconds = timeout_seconds
 
-    def sample(self, url: str, size: int) -> list[tuple[int, int, int]] | None:
+    def sample(self, url: str, columns: int, rows: int) -> list[tuple[int, int, int]] | None:
         try:
             response = httpx.get(url, timeout=min(self.timeout_seconds, 25), follow_redirects=True)
             response.raise_for_status()
-            image = Image.open(BytesIO(response.content)).convert("RGB").resize((size, size))
+            image = Image.open(BytesIO(response.content)).convert("RGB").resize(
+                (columns, rows), Image.Resampling.BOX)
             return list(image.getdata())
         except Exception:
             return None
+
+
+class ImageryDateSource:
+    """Best-effort capture date of the Esri tile under the scene centre; None means unknown."""
+
+    url = "https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/identify"
+
+    def __init__(self, timeout_seconds: float) -> None:
+        self.timeout_seconds = timeout_seconds
+
+    def fetch(self, center: tuple[float, float]) -> str | None:
+        lng, lat = center
+        try:
+            response = httpx.get(self.url, timeout=min(self.timeout_seconds, 15), params={
+                "f": "json", "geometry": f"{lng},{lat}", "geometryType": "esriGeometryPoint",
+                "sr": 4326, "layers": "all", "tolerance": 0, "returnGeometry": "false",
+                "mapExtent": f"{lng - .005},{lat - .005},{lng + .005},{lat + .005}",
+                "imageDisplay": "1024,1024,96"})
+            response.raise_for_status()
+            return imagery_date(response.json())
+        except Exception:
+            return None
+
+
+def imagery_date(payload: dict[str, Any]) -> str | None:
+    for result in payload.get("results", []):
+        for key, value in (result.get("attributes") or {}).items():
+            if "DATE" not in key.upper():
+                continue
+            try:
+                return datetime.strptime(str(value).strip(), "%Y%m%d").date().isoformat()
+            except ValueError:
+                continue
+    return None
+
+
+def satellite_export_url(bbox: dict[str, float]) -> str:
+    # ArcGIS widens the exported extent when the image and bbox aspect ratios differ, which
+    # would shift colours against the terrain, so the pixel size follows the bbox.
+    width, height = bbox["east"] - bbox["west"], bbox["north"] - bbox["south"]
+    longest = max(width, height)
+    size = f"{max(1, round(1024 * width / longest))},{max(1, round(1024 * height / longest))}"
+    return ("https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/export"
+            f"?bbox={bbox['west']},{bbox['south']},{bbox['east']},{bbox['north']}"
+            f"&size={size}&bboxSR=4326&imageSR=4326&format=jpg&f=image")
 
 
 class TerrariumDemSource:
@@ -276,10 +383,8 @@ def apply_operations(manifest: dict[str, Any], operations: list[dict[str, Any]],
 
 def rewrite_gaussian_ply(source: Path, destination: Path, previous: dict[str, Any],
                          current: dict[str, Any], operations: list[dict[str, Any]]) -> None:
-    """Apply group edits to an ASCII 3DGS PLY without retraining the scene."""
-    lines = source.read_text(encoding="ascii").splitlines()
-    header_end = lines.index("end_header") + 1
-    rows = [line.split() for line in lines[header_end:]]
+    """Apply group edits to a 3DGS PLY without retraining the scene."""
+    rows = read_gaussian_ply(source)
     ranges = {item["id"]: item["range"] for item in previous["gaussian"]["groups"]}
     before = {item["id"]: item for item in previous.get("objects", [])}
     after = {item["id"]: item for item in current.get("objects", [])}
@@ -297,27 +402,27 @@ def rewrite_gaussian_ply(source: Path, destination: Path, previous: dict[str, An
         yaw = math.radians(new_transform["rotation"][1] - old_transform["rotation"][1])
         cosine, sine = math.cos(yaw), math.sin(yaw)
         for row in rows[start:end]:
-            local_x = (float(row[0]) - old_position[0]) * ratio[0]
-            local_y = (float(row[1]) - old_position[1]) * ratio[1]
-            local_z = (float(row[2]) - old_position[2]) * ratio[2]
-            row[0] = f"{local_x * cosine - local_z * sine + new_position[0]:.7g}"
-            row[1] = f"{local_y + new_position[1]:.7g}"
-            row[2] = f"{local_x * sine + local_z * cosine + new_position[2]:.7g}"
+            local_x = (row[0] - old_position[0]) * ratio[0]
+            local_y = (row[1] - old_position[1]) * ratio[1]
+            local_z = (row[2] - old_position[2]) * ratio[2]
+            row[0] = local_x * cosine - local_z * sine + new_position[0]
+            row[1] = local_y + new_position[1]
+            row[2] = local_x * sine + local_z * cosine + new_position[2]
             for index in range(3):
-                row[10 + index] = f"{float(row[10 + index]) + math.log(max(ratio[index], .0001)):.7g}"
+                row[10 + index] += math.log(max(ratio[index], .0001))
             if abs(yaw) > 1e-8:
-                old_quaternion = tuple(float(row[index]) for index in range(13, 17))
-                rotated = quaternion_multiply((math.cos(yaw / 2), 0, math.sin(yaw / 2), 0),
-                                              old_quaternion)
-                row[13:17] = [f"{value:.7g}" for value in rotated]
-            if not after[object_id].get("visible", True):
-                row[9] = "-20"
+                # Positions above turn x towards +z, which is a negative turn about y.
+                row[13:17] = quaternion_multiply((math.cos(yaw / 2), 0, -math.sin(yaw / 2), 0),
+                                                 tuple(row[13:17]))
             appearance = after[object_id].get("appearance", {})
-            if "opacity" in appearance:
+            if not after[object_id].get("visible", True):
+                row[9] = HIDDEN_OPACITY_LOGIT
+            elif "opacity" in appearance:
                 opacity = min(.9999, max(.0001, float(appearance["opacity"])))
-                row[9] = f"{math.log(opacity / (1 - opacity)):.7g}"
-    destination.write_text("\n".join(lines[:header_end] + [" ".join(row) for row in rows]) + "\n",
-                           encoding="ascii")
+                row[9] = math.log(opacity / (1 - opacity))
+            else:
+                row[9] = VISIBLE_OPACITY_LOGIT
+    save_ply_rows(destination, rows)
     current["gaussian"]["asset"] = f"/v1/scenes/{current['scene_id']}/assets/{destination.name}"
 
 
@@ -346,34 +451,76 @@ def local_extent_m(request: SceneCreate) -> tuple[float, float]:
             (bbox.north - bbox.south) * 110_540)
 
 
-def fill_grid(values: list[float | None]) -> tuple[list[float], bool]:
-    known = [float(value) for value in values if value is not None and math.isfinite(value)]
+def fill_grid(values: list[float | None], size: int) -> tuple[list[float], float]:
+    """Fill gaps from the nearest valid sample and report the observed share."""
+    known = {index: float(value) for index, value in enumerate(values)
+             if value is not None and math.isfinite(value)}
     if not known:
-        return [0.0] * len(values), False
-    fallback = sorted(known)[len(known) // 2]
-    return [float(value) if value is not None and math.isfinite(value) else fallback for value in values], True
+        raise SceneError("DEM_UNAVAILABLE", "No elevation samples are available for this site", True)
+
+    def nearest(index: int) -> float:
+        row, column = divmod(index, size)
+        closest = min(known, key=lambda item: (item // size - row) ** 2 + (item % size - column) ** 2)
+        return known[closest]
+
+    return ([known[index] if index in known else nearest(index) for index in range(len(values))],
+            len(known) / len(values))
 
 
 def sample_grid(values: list[float], size: int, extent: tuple[float, float], x: float, z: float) -> float:
-    col = max(0, min(size - 1, round((x / extent[0] + .5) * (size - 1))))
-    row = max(0, min(size - 1, round((z / extent[1] + .5) * (size - 1))))
-    return values[row * size + col] - min(values)
+    """Bilinear height above the lowest sample."""
+    column = max(0.0, min(size - 1.0, (x / extent[0] + .5) * (size - 1)))
+    row = max(0.0, min(size - 1.0, (z / extent[1] + .5) * (size - 1)))
+    left, above = min(int(column), size - 2), min(int(row), size - 2)
+    u, v = column - left, row - above
+    base = above * size + left
+    upper = values[base] * (1 - u) + values[base + 1] * u
+    lower = values[base + size] * (1 - u) + values[base + size + 1] * u
+    return upper * (1 - v) + lower * v - min(values)
 
 
 def terrain_splats(output: list[dict[str, Any]], elevations: list[float], size: int,
-                    extent: tuple[float, float], season: str, rng: random.Random,
-                    satellite_colors: list[tuple[int, int, int]] | None = None) -> None:
+                   extent: tuple[float, float], season: str, columns: int, rows: int,
+                   satellite_colors: list[tuple[int, int, int]] | None = None) -> None:
     base = min(elevations)
+    relative = [value - base for value in elevations]
     colors = {"winter": (105, 125, 82), "spring": (72, 135, 58),
               "summer": (49, 112, 48), "autumn": (119, 112, 55)}
-    for row in range(size):
-        for col in range(size):
-            x = (col / (size - 1) - .5) * extent[0]
-            z = (row / (size - 1) - .5) * extent[1]
-            y = elevations[row * size + col] - base
-            source_color = satellite_colors[row * size + col] if satellite_colors else colors[season]
-            color = tuple(max(0, min(255, channel + rng.randint(-4, 4))) for channel in source_color)
-            output.append(splat(x, y, z, color, (extent[0] / size * .72, 1.4, extent[1] / size * .72)))
+    scale = (extent[0] / columns * .72, .6, extent[1] / rows * .72)
+    for row in range(rows):
+        for column in range(columns):
+            x = (column / (columns - 1) - .5) * extent[0]
+            z = (row / (rows - 1) - .5) * extent[1]
+            color = satellite_colors[row * columns + column] if satellite_colors else colors[season]
+            output.append(splat(x, sample_grid(relative, size, extent, x, z), z, color, scale))
+
+
+def mapped_building_splats(output: list[dict[str, Any]], building: Building, elevations: list[float],
+                           size: int, extent: tuple[float, float]) -> tuple[float, float, float]:
+    """Trace the mapped footprint with oriented wall and roof splats; return its anchor."""
+    shape, height = building.footprint, building.height_m
+    centre = shape.representative_point()
+    ground = min(sample_grid(elevations, size, extent, x, z) for x, z in shape.exterior.coords)
+    wall, roof = (188, 184, 176), (142, 138, 132)
+    step = max(3.0, math.sqrt(shape.area) / 4)
+    layers = max(1, min(8, math.ceil(height / 12)))
+    for ring in (shape.exterior, *shape.interiors):
+        points = list(ring.coords)
+        for (x1, z1), (x2, z2) in zip(points, points[1:]):
+            length = math.hypot(x2 - x1, z2 - z1)
+            if length < .5:
+                continue
+            pieces = max(1, math.ceil(length / max(step, 6)))
+            yaw = -math.atan2(z2 - z1, x2 - x1)
+            for piece in range(pieces):
+                along = (piece + .5) / pieces
+                for layer in range(layers):
+                    output.append(splat(x1 + (x2 - x1) * along, ground + height * (layer + .5) / layers,
+                                        z1 + (z2 - z1) * along, wall,
+                                        (length / pieces * .55, height / layers * .5, .15), yaw))
+    for x, z in footprint_samples(shape, step):
+        output.append(splat(x, ground + height, z, roof, (step * .55, .2, step * .55)))
+    return centre.x, ground, centre.y
 
 
 def tree_splats(output: list[dict[str, Any]], x: float, y: float, z: float,
@@ -397,28 +544,45 @@ def building_splats(output: list[dict[str, Any]], x: float, y: float, z: float, 
 
 
 def splat(x: float, y: float, z: float, color: tuple[int, int, int],
-          scale: tuple[float, float, float]) -> dict[str, Any]:
-    return {"position": (x, y, z), "color": color, "scale": scale}
+          scale: tuple[float, float, float], yaw: float = 0) -> dict[str, Any]:
+    return {"position": (x, y, z), "color": color, "scale": scale, "yaw": yaw}
 
 
-def group(group_id: str, kind: str, start: int, end: int, state: str, confidence: float) -> dict[str, Any]:
+def group(group_id: str, kind: str, start: int, end: int, state: str, confidence: float,
+          visible: bool = True) -> dict[str, Any]:
     return {"id": group_id, "kind": kind, "range": [start, end],
-            "provenance": state, "confidence": confidence, "visible": True}
+            "provenance": state, "confidence": confidence, "visible": visible}
+
+
+PLY_PROPERTIES = ("x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
+                  "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3")
+
+
+def save_ply_rows(path: Path, rows: np.ndarray) -> None:
+    # SuperSplat only loads binary little-endian PLY files.
+    header = ["ply", "format binary_little_endian 1.0", f"element vertex {len(rows)}",
+              *(f"property float {name}" for name in PLY_PROPERTIES), "end_header", ""]
+    path.write_bytes("\n".join(header).encode("ascii") + rows.astype("<f4").tobytes())
+
+
+def read_gaussian_ply(path: Path) -> np.ndarray:
+    """Read binary scenes and the ASCII files written before site_scene_0.2."""
+    header, body = path.read_bytes().split(b"end_header\n", 1)
+    if b"format ascii" in header:
+        values = np.array(body.split(), dtype=np.float64)
+    else:
+        values = np.frombuffer(body, dtype="<f4").astype(np.float64)
+    return values.reshape(-1, len(PLY_PROPERTIES))
 
 
 def write_gaussian_ply(path: Path, gaussians: list[dict[str, Any]]) -> None:
-    properties = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
-                  "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
-    header = ["ply", "format ascii 1.0", f"element vertex {len(gaussians)}"]
-    header.extend(f"property float {name}" for name in properties)
-    header.append("end_header")
     rows = []
     for item in gaussians:
         x, y, z = item["position"]
-        r, g, b = item["color"]
-        sx, sy, sz = item["scale"]
-        dc = [((value / 255) - .5) / SH_C0 for value in (r, g, b)]
-        rows.append(" ".join(f"{value:.7g}" for value in (
-            x, y, z, 0, 1, 0, *dc, 4.0, math.log(max(sx, .01)), math.log(max(sy, .01)),
-            math.log(max(sz, .01)), 1, 0, 0, 0)))
-    path.write_text("\n".join(header + rows) + "\n", encoding="ascii")
+        dc = [((value / 255) - .5) / SH_C0 for value in item["color"]]
+        yaw = item.get("yaw", 0) / 2
+        opacity = VISIBLE_OPACITY_LOGIT if item.get("visible", True) else HIDDEN_OPACITY_LOGIT
+        rows.append((x, y, z, 0, 1, 0, *dc, opacity,
+                     *(math.log(max(value, .01)) for value in item["scale"]),
+                     math.cos(yaw), 0, math.sin(yaw), 0))
+    save_ply_rows(path, np.array(rows))
