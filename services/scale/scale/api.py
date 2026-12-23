@@ -318,7 +318,7 @@ def get_scene_asset(scene_id: UUID, asset_name: str, request: Request,
                     storage: Repository = Depends(get_repository)) -> Response:
     require_scene(scene_id, storage)
     require_scene_token(scene_id, view_token, storage)
-    allowed = asset_name in {"scene.json", "scene.ply"} or (
+    allowed = asset_name in {"scene.json", "scene.ply", "imagery.png"} or (
         asset_name.startswith("scene-r") and asset_name.endswith((".json", ".ply")) and
         asset_name[7:asset_name.rfind(".")].isdigit())
     if not allowed:
@@ -328,6 +328,8 @@ def get_scene_asset(scene_id: UUID, asset_name: str, request: Request,
     if not path.exists():
         raise HTTPException(404, detail={"code": "SCENE_ASSET_NOT_FOUND",
             "message": "Scene asset is not available", "retryable": False, "details": {}})
+    if asset_name.endswith(".png"):
+        return FileResponse(path, media_type="image/png")
     media_type = "application/json" if asset_name.endswith(".json") else "application/octet-stream"
     # A standard scene shrinks to about a sixth of its size.
     if accepts_gzip(request.headers.get("accept-encoding", "")):

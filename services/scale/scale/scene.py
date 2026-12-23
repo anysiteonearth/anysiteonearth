@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
 from datetime import datetime, timezone
 from io import BytesIO
@@ -19,15 +20,17 @@ from shapely.strtree import STRtree
 from .buildings import Building, BuildingSet, BuildingSource, footprint_samples
 from .config import Settings
 from .heights import estimate_heights
+from .imagery import SceneImage, create_imagery
 from .overture import OvertureSource
 from .schemas import SceneCreate
 from .sources import OSMSource, SourceError
+from .terrain import TerrainSource
 
 
 SH_C0 = 0.28209479177387814
 VISIBLE_OPACITY_LOGIT = 4.0
 HIDDEN_OPACITY_LOGIT = -20.0
-# Colour follows ~1 m imagery; relief stays interpolated from the ~30 m DEM.
+# Colour follows the imagery grid; relief stays interpolated from the ~30 m DEM.
 SURFACE_SPACING_M = {"draft": 10.0, "standard": 5.0}
 
 
@@ -48,11 +51,8 @@ class SiteSceneCompiler:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        # PNG Terrarium decoding avoids GDAL remote-COG crashes observed on macOS/Python 3.13.
-        # The existing Scale analysis pipeline continues to use Copernicus GLO-30 on Linux.
-        self.dem = TerrariumDemSource(settings.request_timeout_seconds)
-        self.satellite = SatelliteSampler(settings.request_timeout_seconds)
-        self.imagery_dates = ImageryDateSource(settings.request_timeout_seconds)
+        self.terrain = TerrainSource(TerrariumDemSource(settings.request_timeout_seconds))
+        self.imagery = create_imagery(settings.scene_imagery, settings.request_timeout_seconds)
         self.overture = OvertureSource(settings.cache_dir / "overture", settings.request_timeout_seconds)
         self.buildings = BuildingSource(self.overture, OSMSource(
             settings.overpass_endpoints, settings.request_timeout_seconds, settings.max_segments,
@@ -61,25 +61,16 @@ class SiteSceneCompiler:
         self.profile_provider = RegionProfileProvider(settings)
         settings.scene_asset_dir.mkdir(parents=True, exist_ok=True)
 
+    def _imagery(self, request: SceneCreate, extent: tuple[float, float]) -> SceneImage | None:
+        try:
+            return self.imagery.fetch(request.bbox, extent) if self.imagery else None
+        except (httpx.HTTPError, OSError):
+            return None
+
     def compile(self, scene_id: UUID, request: SceneCreate,
                 progress: Callable[[str, int], None]) -> dict[str, Any]:
-        progress("sampling_observed_dem", 15)
-        grid_size = 33 if request.quality.value == "draft" else 49
-        points, center = geographic_grid(request, grid_size)
-        try:
-            values = self.dem.elevation_profile(request.bbox, points)
-        except SourceError as error:
-            raise SceneError("DEM_UNAVAILABLE", str(error), True) from error
-        elevations, observed_fraction = fill_grid(values, grid_size)
-        terrain_state = "observed" if observed_fraction == 1 else "partially_observed"
-        terrain_confidence = round(.82 * observed_fraction, 2)
+        progress("acquiring_buildings", 15)
         warnings: list[dict[str, Any]] = []
-        if observed_fraction < 1:
-            warnings.append({"code": "DEM_PARTIAL_COVERAGE", "retryable": True,
-                "message": f"{1 - observed_fraction:.0%} of elevation samples were missing "
-                           "and copied from the nearest valid sample"})
-
-        progress("acquiring_buildings", 26)
         extent = local_extent_m(request)
         try:
             mapped = self.buildings.fetch(request.bbox, extent)
@@ -92,27 +83,45 @@ class SiteSceneCompiler:
             warnings.append({"code": "BUILDING_LIMIT", "retryable": False,
                 "message": f"{mapped.omitted_count} smaller buildings were omitted"})
 
+        progress("sampling_ground_terrain", 26)
+        grid_size = 33 if request.quality.value == "draft" else 49
+        points, center = geographic_grid(request, grid_size)
+        terrain = self.terrain.fetch(request.bbox, extent, mapped.buildings, points, grid_size)
+        if terrain is None:
+            raise SceneError("DEM_UNAVAILABLE", "No elevation samples are available for this site", True)
+        elevations, observed_fraction = terrain.values, terrain.observed_fraction
+        terrain_state = "observed" if observed_fraction == 1 else "partially_observed"
+        if observed_fraction < 1:
+            warnings.append({"code": "DEM_PARTIAL_COVERAGE", "retryable": True,
+                "message": f"{1 - observed_fraction:.0%} of elevation samples were missing "
+                           "and copied from the nearest valid sample"})
+        terrain.horizon_deg = self.terrain.horizon(
+            request.bbox, sample_grid(elevations, grid_size, extent, 0, 0) + min(elevations))
+        if terrain.horizon_deg is None:
+            warnings.append({"code": "HORIZON_UNAVAILABLE", "retryable": True,
+                "message": "Hills beyond the scene could not be read, so sunlight may be overestimated"})
+
         progress("classifying_regional_archetype", 34)
         rng = random.Random(request.seed)
         gaussians: list[dict[str, Any]] = []
         groups: list[dict[str, Any]] = []
 
         bbox = request.bbox.model_dump()
-        satellite_url = satellite_export_url(bbox)
         spacing = SURFACE_SPACING_M[request.quality.value]
         columns, rows = (max(2, round(side / spacing) + 1) for side in extent)
-        satellite_colors = self.satellite.sample(satellite_url, columns, rows)
-        captured_at = self.imagery_dates.fetch(center) if satellite_colors else None
-        if not satellite_colors:
+        imagery = self._imagery(request, extent)
+        satellite_colors = list(imagery.image.resize(
+            (columns, rows), Image.Resampling.BOX).getdata()) if imagery else None
+        if not imagery:
             warnings.append({"code": "IMAGERY_UNAVAILABLE", "retryable": True,
                 "message": "Satellite imagery is unavailable; terrain uses a seasonal placeholder colour"})
-        profile = self.profile_provider.classify(request, satellite_url)
+        profile = self.profile_provider.classify(request, imagery)
 
         progress("compiling_gaussian_terrain", 48)
         terrain_splats(gaussians, elevations, grid_size, extent, request.season, columns, rows,
                        satellite_colors)
         groups.append(group("terrain", "terrain", 0, len(gaussians), terrain_state,
-                            terrain_confidence))
+                            terrain.confidence))
 
         progress("placing_semantic_splats", 63)
         objects: list[dict[str, Any]] = []
@@ -170,6 +179,8 @@ class SiteSceneCompiler:
         asset_dir.mkdir(parents=True, exist_ok=True)
         ply_path = asset_dir / "scene.ply"
         write_gaussian_ply(ply_path, gaussians)
+        if imagery:
+            imagery.image.save(asset_dir / "imagery.png", optimize=True)
 
         manifest = {
             "type": "SiteScene", "version": self.version, "scene_id": str(scene_id),
@@ -180,7 +191,10 @@ class SiteSceneCompiler:
             "region_profile": profile,
             "elevation": {"observed_fraction": round(observed_fraction, 4),
                           "min_m": round(min(elevations), 2), "max_m": round(max(elevations), 2),
-                          "grid_size": grid_size, "values_m": [round(value, 2) for value in elevations]},
+                          "grid_size": grid_size, "values_m": [round(value, 2) for value in elevations],
+                          "surface": "ground_estimate", "built_fraction": round(terrain.built_fraction, 3),
+                          "lowered_mean_m": round(terrain.lowered_mean_m, 2),
+                          "horizon_deg": terrain.horizon_deg},
             "gaussian": {
                 "primary_visual": True, "format": "3dgs-ply", "asset": f"/v1/scenes/{scene_id}/assets/scene.ply",
                 "count": len(gaussians), "groups": groups,
@@ -191,13 +205,10 @@ class SiteSceneCompiler:
             "objects": objects,
             "environment": {"season": request.season, "weather": "clear", "time_of_day": 15},
             "sources": [
-                {"name": getattr(self.dem, "name", "Digital elevation model"),
-                 "state": terrain_state, "native_resolution_m": 30, "quality": terrain_confidence,
-                 "observed_fraction": round(observed_fraction, 4), "captured_at": None},
-                {"name": "ESRI World Imagery",
-                 "state": "observed_satellite" if satellite_colors else "unavailable",
-                 "url": satellite_url, "display_resolution_m": spacing,
-                 "captured_at": captured_at},
+                {"name": terrain.source, "state": terrain_state, "native_resolution_m": 30,
+                 "quality": terrain.confidence, "observed_fraction": round(observed_fraction, 4),
+                 "captured_at": None, "license": "open, attribution required"},
+                imagery_record(imagery, scene_id, spacing),
                 {"name": mapped.source_name, "state": building_state,
                  "license": "ODbL 1.0", "mapped_count": mapped.mapped_count,
                  "shown_count": len(mapped.buildings), "captured_at": None,
@@ -214,69 +225,20 @@ class SiteSceneCompiler:
         (asset_dir / "scene.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         progress("scene_ready", 96)
         return {"manifest": manifest, "assets": {
+            **({"imagery": f"/v1/scenes/{scene_id}/assets/imagery.png"} if imagery else {}),
             "scene": f"/v1/scenes/{scene_id}/assets/scene.json",
             "gaussian": f"/v1/scenes/{scene_id}/assets/scene.ply",
         }}
 
 
-class SatelliteSampler:
-    def __init__(self, timeout_seconds: float) -> None:
-        self.timeout_seconds = timeout_seconds
-
-    def sample(self, url: str, columns: int, rows: int) -> list[tuple[int, int, int]] | None:
-        try:
-            response = httpx.get(url, timeout=min(self.timeout_seconds, 25), follow_redirects=True)
-            response.raise_for_status()
-            image = Image.open(BytesIO(response.content)).convert("RGB").resize(
-                (columns, rows), Image.Resampling.BOX)
-            return list(image.getdata())
-        except Exception:
-            return None
-
-
-class ImageryDateSource:
-    """Best-effort capture date of the Esri tile under the scene centre; None means unknown."""
-
-    url = "https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/identify"
-
-    def __init__(self, timeout_seconds: float) -> None:
-        self.timeout_seconds = timeout_seconds
-
-    def fetch(self, center: tuple[float, float]) -> str | None:
-        lng, lat = center
-        try:
-            response = httpx.get(self.url, timeout=min(self.timeout_seconds, 15), params={
-                "f": "json", "geometry": f"{lng},{lat}", "geometryType": "esriGeometryPoint",
-                "sr": 4326, "layers": "all", "tolerance": 0, "returnGeometry": "false",
-                "mapExtent": f"{lng - .005},{lat - .005},{lng + .005},{lat + .005}",
-                "imageDisplay": "1024,1024,96"})
-            response.raise_for_status()
-            return imagery_date(response.json())
-        except Exception:
-            return None
-
-
-def imagery_date(payload: dict[str, Any]) -> str | None:
-    for result in payload.get("results", []):
-        for key, value in (result.get("attributes") or {}).items():
-            if "DATE" not in key.upper():
-                continue
-            try:
-                return datetime.strptime(str(value).strip(), "%Y%m%d").date().isoformat()
-            except ValueError:
-                continue
-    return None
-
-
-def satellite_export_url(bbox: dict[str, float]) -> str:
-    # ArcGIS widens the exported extent when the image and bbox aspect ratios differ, which
-    # would shift colours against the terrain, so the pixel size follows the bbox.
-    width, height = bbox["east"] - bbox["west"], bbox["north"] - bbox["south"]
-    longest = max(width, height)
-    size = f"{max(1, round(1024 * width / longest))},{max(1, round(1024 * height / longest))}"
-    return ("https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/export"
-            f"?bbox={bbox['west']},{bbox['south']},{bbox['east']},{bbox['north']}"
-            f"&size={size}&bboxSR=4326&imageSR=4326&format=jpg&f=image")
+def imagery_record(imagery: SceneImage | None, scene_id: UUID, spacing: float) -> dict[str, Any]:
+    if imagery is None:
+        return {"name": "Satellite imagery", "state": "unavailable", "captured_at": None}
+    return {"name": imagery.provider, "state": "observed_satellite", "license": imagery.licence,
+            "attribution": imagery.attribution, "captured_at": imagery.captured_at,
+            "native_resolution_m": imagery.native_resolution_m, "display_resolution_m": spacing,
+            "reference": imagery.reference, "cloud_free_fraction": imagery.cloud_free_fraction,
+            "asset": f"/v1/scenes/{scene_id}/assets/imagery.png"}
 
 
 class TerrariumDemSource:
@@ -327,14 +289,17 @@ class RegionProfileProvider:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def classify(self, request: SceneCreate, satellite_url: str) -> dict[str, Any]:
+    def classify(self, request: SceneCreate, imagery: SceneImage | None) -> dict[str, Any]:
         fallback = {"terrain": "hilly_rural", "settlement": "dispersed_village",
                     "building_style": "south_china_masonry", "vegetation": "subtropical_mixed",
                     "building_count": 12, "vegetation_clusters": 34,
                     "provider": "deterministic_archetype", "confidence": .42}
-        if not (self.settings.scene_generation_base_url and
+        if not (imagery and self.settings.scene_generation_base_url and
                 self.settings.scene_generation_api_key and self.settings.scene_generation_model):
             return fallback
+        buffer = BytesIO()
+        imagery.image.convert("RGB").save(buffer, "JPEG", quality=88)
+        image_url = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
         endpoint = self.settings.scene_generation_base_url.rstrip("/") + "/chat/completions"
         prompt = (
             "Classify this one-square-kilometre satellite image for a constrained geographic "
@@ -350,7 +315,7 @@ class RegionProfileProvider:
                     "response_format": {"type": "json_object"},
                     "messages": [{"role": "user", "content": [
                         {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": satellite_url}},
+                        {"type": "image_url", "image_url": {"url": image_url}},
                     ]}], "temperature": 0,
                 })
             response.raise_for_status()
@@ -456,22 +421,6 @@ def local_extent_m(request: SceneCreate) -> tuple[float, float]:
     lat = (bbox.south + bbox.north) / 2
     return ((bbox.east - bbox.west) * 111_320 * math.cos(math.radians(lat)),
             (bbox.north - bbox.south) * 110_540)
-
-
-def fill_grid(values: list[float | None], size: int) -> tuple[list[float], float]:
-    """Fill gaps from the nearest valid sample and report the observed share."""
-    known = {index: float(value) for index, value in enumerate(values)
-             if value is not None and math.isfinite(value)}
-    if not known:
-        raise SceneError("DEM_UNAVAILABLE", "No elevation samples are available for this site", True)
-
-    def nearest(index: int) -> float:
-        row, column = divmod(index, size)
-        closest = min(known, key=lambda item: (item // size - row) ** 2 + (item % size - column) ** 2)
-        return known[closest]
-
-    return ([known[index] if index in known else nearest(index) for index in range(len(values))],
-            len(known) / len(values))
 
 
 def sample_grid(values: list[float], size: int, extent: tuple[float, float], x: float, z: float) -> float:
