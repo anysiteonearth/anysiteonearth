@@ -74,7 +74,7 @@ def building_height(tags: dict[str, Any], measured_by: str = "osm_height"
     height = positive_number(tags.get("height"))
     if height and height <= MAX_HEIGHT_M:
         margin = max(1.0, height * {"lidar": .02, "ml_height": .3}.get(measured_by, .1))
-        return height, max(1.0, height - margin), height + margin, measured_by
+        return height, min(height, max(1.0, height - margin)), height + margin, measured_by
     levels = positive_number(tags.get("building:levels"))
     if levels and levels * METRES_PER_LEVEL <= MAX_HEIGHT_M:
         low, high = (levels * value for value in LEVEL_HEIGHT_RANGE_M)
