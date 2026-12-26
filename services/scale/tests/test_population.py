@@ -42,6 +42,17 @@ def test_no_data_is_not_reported_as_nobody(tmp_path):
     assert caught.value.retryable
 
 
+@pytest.mark.parametrize("gap", ["cell", "edge"])
+def test_a_partial_gap_is_not_counted_as_empty(tmp_path, gap):
+    values = np.full((400, 400), 5.)
+    if gap == "cell":
+        values[195, 205] = -200
+    site = SITE if gap == "cell" else BBox(west=10.19, south=50.0, east=10.199, north=50.01)
+    with pytest.raises(SourceError) as caught:
+        PopulationSource(raster(tmp_path / "p.tif", values)).fetch(site)
+    assert caught.value.code == "POPULATION_NO_RECORDS"
+
+
 @pytest.mark.parametrize(("retryable", "state"), [(True, "unavailable"), (False, "no_records")])
 def test_a_scene_survives_without_population(tmp_path, retryable, state):
     class Broken:

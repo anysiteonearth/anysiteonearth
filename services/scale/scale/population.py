@@ -35,11 +35,11 @@ class PopulationGrid:
     rows: int
     columns: int
     counts: list[float]
-    missing_fraction: float
 
     def record(self) -> dict[str, Any]:
         return {"epoch": 2020, "west": self.west, "north": self.north, "step_deg": self.step_deg,
                 "rows": self.rows, "columns": self.columns, "counts": self.counts,
+                "spread_basis": "disagreement with HRSL in 20 cities outside mainland China",
                 "spread": {str(radius): SPREAD[radius] for radius in RADII_M}}
 
 
@@ -66,10 +66,10 @@ class PopulationSource:
         except (RasterioError, ValueError) as error:
             raise SourceError("POPULATION_UNAVAILABLE", "The population grid could not be read") from error
         values = np.ma.masked_less(np.ma.masked_invalid(cells), 0)
-        missing = float(np.ma.getmaskarray(values).mean())
-        if missing == 1:
+        # The published grid has a value everywhere, sea included, so a gap means the window left it
+        # (beside the antimeridian). Counting that part as empty would understate the residents.
+        if np.ma.getmaskarray(values).any():
             raise SourceError("POPULATION_NO_RECORDS", "The population grid has no data here", retryable=False)
         return PopulationGrid(west=origin.c, north=origin.f, step_deg=origin.a,
                               rows=values.shape[0], columns=values.shape[1],
-                              counts=[round(float(value), 1) for value in values.filled(0).ravel()],
-                              missing_fraction=missing)
+                              counts=[round(float(value), 1) for value in values.data.ravel()])

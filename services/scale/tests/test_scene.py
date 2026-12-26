@@ -76,7 +76,7 @@ class StubContext:
 
 class StubPopulation:
     def fetch(self, _bbox):
-        return PopulationGrid(110, 30, .001, 1, 2, [3.5, 4], 0)
+        return PopulationGrid(110, 30, .001, 1, 2, [3.5, 4])
 
 
 def stub_compiler(tmp_path):
