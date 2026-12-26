@@ -101,3 +101,25 @@ def test_model_exports_are_closed_solids_with_true_size(scene):
     lines = export.dxf().decode().split("\r\n")
     assert lines[-3:] == ["0", "EOF", ""]
     assert lines.count("SCHEME") == 6 and "BUILDING_CORRECTED" in lines
+
+
+def test_export_sources_round_trip():
+    sources = [{"name": "合成地形", "license": "Demo-1.0", "attribution": "© Demo\r\n" + "测" * 100},
+               {"name": "Synthetic imagery", "state": "unavailable"}]
+    site = {"extent_m": {"width": 100, "height": 100},
+            "extent": {"west": 0, "south": 0, "east": .001, "north": .001},
+            "terrain": {"size": 2, "values_m": [0, 1, 2, 3]}, "sources": sources,
+            "buildings": [], "roads": [], "water": [], "places": [], "transit": []}
+    export = SiteExport(site, SitePlan())
+    assert json.loads(export.geojson())["sources"] == sources
+
+    glb = export.glb()
+    size, kind = struct.unpack_from("<I4s", glb, 12)
+    assert kind == b"JSON" and size % 4 == 0
+    assert json.loads(glb[20:20 + size])["extras"]["sources"] == sources
+
+    lines = export.dxf().decode("ascii").split("\r\n")
+    comments = [value for code, value in zip(lines[::2], lines[1::2])
+                if code == "999" and value.startswith("sources:")]
+    assert len(comments) > 1 and all(len(value) <= 255 for value in comments)
+    assert json.loads("".join(value.removeprefix("sources:") for value in comments)) == sources

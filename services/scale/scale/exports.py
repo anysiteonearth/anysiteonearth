@@ -164,7 +164,8 @@ class SiteExport:
             "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}], "nodes": nodes,
             "meshes": gltf_meshes, "materials": materials, "accessors": accessors, "bufferViews": views,
             "buffers": [{"byteLength": len(binary)}],
-            "extras": {"extent": self.site["extent"], "units": "metres"}}, ensure_ascii=False).encode()
+            "extras": {"extent": self.site["extent"], "units": "metres",
+                       "sources": self.site["sources"]}}, ensure_ascii=False).encode()
         document += b" " * (-len(document) % 4)
         return (struct.pack("<4sII", b"glTF", 2, 28 + len(document) + len(binary))
                 + struct.pack("<I4s", len(document), b"JSON") + document
@@ -172,7 +173,12 @@ class SiteExport:
 
     def dxf(self) -> bytes:
         """R12 polylines in metres (x east, y north); buildings carry elevation and thickness."""
-        lines = ["999", CREDIT.replace("©", "(c)"), "0", "SECTION", "2", "ENTITIES"]
+        lines = ["999", CREDIT.replace("©", "(c)")]
+        # Keep R12 comments ASCII and short. Concatenate the payloads to recover the JSON.
+        sources = json.dumps(self.site["sources"], ensure_ascii=True, separators=(",", ":"))
+        for offset in range(0, len(sources), 240):
+            lines.extend(["999", "sources:" + sources[offset:offset + 240]])
+        lines.extend(["0", "SECTION", "2", "ENTITIES"])
 
         def polyline(layer: str, points: list[tuple[float, float]], closed: bool, elevation: float = 0,
                      thickness: float = 0) -> None:
