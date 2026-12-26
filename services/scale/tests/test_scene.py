@@ -360,3 +360,10 @@ def test_readiness_reports_database_failure():
         assert "no route" not in response.text
         assert client.get("/healthz").status_code == 200
     app.dependency_overrides.clear()
+
+
+def test_heights_under_a_metre_keep_their_range_in_order():
+    for tags, measured_by in (({"height": "0.5"}, "osm_height"), ({"height": "2ft"}, "osm_height"),
+                              ({"height": 0.9}, "lidar"), ({"height": 0.2}, "ml_height")):
+        height, low, high, _ = building_height(tags, measured_by)
+        assert 0 < low <= height <= high
