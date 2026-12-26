@@ -92,12 +92,30 @@ contains a view token for share links and a separate edit token that is returned
 once. The compiler writes a genuine 3DGS PLY with stable Gaussian group ranges, which
 `/studio` renders with the self-hosted SuperSplat Viewer. It keeps two layers apart:
 
-- **Observed, visible by default.** Relief is interpolated from AWS Terrarium DEM tiles
-  (about 30 m native), coloured from Esri imagery at about 5 m (`standard`) or 10 m
-  (`draft`). Buildings follow OpenStreetMap footprints; `provenance.height` tells tagged
-  heights from the 6 m default. At most `SCALE_SCENE_MAX_BUILDINGS` (1500) are drawn.
+- **Observed, visible by default.** Building footprints come from Overture Maps
+  (OpenStreetMap plus gap-filling datasets), read directly from its public bucket;
+  Overpass is the fallback. Missing heights are estimated as an interval, see
+  `scale/heights.py`. Relief is the bare ground derived from Copernicus GLO-30 or AWS
+  Terrarium (about 30 m native). Colour comes from the newest clear Sentinel-2 image
+  (10 m). At most `SCALE_SCENE_MAX_BUILDINGS` (1500) are drawn.
 - **Inferred, hidden by default.** Regional-prior vegetation, plus random buildings only
-  where OpenStreetMap returned none. Toggle it with a `set_visibility` operation.
+  where no source returned any. Toggle it with a `set_visibility` operation.
+
+`SCALE_SCENE_IMAGERY` selects `sentinel2` (default), `esri` or `none`. Use `esri` only under
+an agreement that allows storing exported imagery.
+
+`assets/site.json` holds the same site for analysis in the browser: terrain, horizon,
+buildings with height intervals, roads, transit, places and water in scene metres (x east,
+z south). `assets/imagery.png` covers exactly the scene.
+
+A `set_site_plan` operation saves the analyst's focus point, corrected heights, massing
+schemes, notes and field checks (`scale/plan.py`). `GET /v1/scenes/{id}/exports/{format}`
+returns `geojson`, `glb` or `dxf` with those corrections; add `scheme=ID` to include one
+scheme.
+
+Overture deletes old releases. When the shipped `scale/data/overture_index.json` expires,
+the worker indexes the newest release itself, which reads about 400 MB of file footers for
+buildings once. Run `scripts/build_overture_index.py` monthly to avoid that.
 
 Missing data is reported, not filled in: `no_records` and `unavailable` are different
 building states, a scene without any elevation fails with the retryable

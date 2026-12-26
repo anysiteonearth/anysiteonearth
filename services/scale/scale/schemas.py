@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
+from .plan import SitePlan
+
 
 class AnalysisStatus(str, Enum):
     queued = "queued"
@@ -263,10 +265,16 @@ class SceneView(BaseModel):
 class SceneOperation(BaseModel):
     type: Literal[
         "transform_group", "set_visibility", "delete_selection",
-        "set_splat_properties", "replace_archetype", "set_environment",
+        "set_splat_properties", "replace_archetype", "set_environment", "set_site_plan",
     ]
     target_ids: list[str] = Field(default_factory=list, max_length=5000)
     payload: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_plan(self) -> "SceneOperation":
+        if self.type == "set_site_plan":
+            self.payload = SitePlan.model_validate(self.payload).model_dump(mode="json")
+        return self
 
 
 class SceneRevisionCreate(BaseModel):
