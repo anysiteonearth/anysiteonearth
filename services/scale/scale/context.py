@@ -10,6 +10,7 @@ from shapely import transform
 
 from .buildings import Building, projector, scene_area
 from .overture import OvertureSource
+from .population import PopulationGrid
 from .schemas import BBox
 from .sources import SourceError
 
@@ -158,7 +159,7 @@ def building_record(item: Building) -> dict[str, Any]:
 
 
 def site_document(manifest: dict[str, Any], buildings: list[Building],
-                  context: dict[str, Any]) -> dict[str, Any]:
+                  context: dict[str, Any], population: PopulationGrid | None = None) -> dict[str, Any]:
     """Everything the browser needs to draw and analyse the site: scene metres, x east, z south."""
     elevation = manifest["elevation"]
     return {
@@ -171,5 +172,6 @@ def site_document(manifest: dict[str, Any], buildings: list[Building],
         "buildings": [building_record(item) for item in buildings],
         **context["layers"], "states": context["states"],
         "place_total": context["place_total"],
+        "population": population.record() if population else None,
         "sources": manifest["sources"], "warnings": manifest["warnings"],
     }
