@@ -2,12 +2,13 @@
 
 import 'leaflet/dist/leaflet.css';
 import { useEffect, useState } from 'react';
-import { GeoJSON, MapContainer, TileLayer, useMap } from 'react-leaflet';
+import { CircleMarker, GeoJSON, MapContainer, Polyline, TileLayer, useMap, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
 import {
   ScaleActivity,
   ScaleAnyFeature,
   ScaleFeatureCollection,
+  ScaleLearningTasks,
   ScaleRoadProperties,
   ScaleSeason,
 } from '@/types';
@@ -41,6 +42,32 @@ function FitResult({ result }: { result: ScaleFeatureCollection | null }) {
   return null;
 }
 
+function GeometryEditor({ coordinates, onChange }: {
+  coordinates: number[][] | null;
+  onChange: (coordinates: number[][]) => void;
+}) {
+  const map = useMapEvents({
+    click(event) {
+      if (!coordinates) return;
+      onChange([...coordinates, [event.latlng.lng, event.latlng.lat]]);
+    },
+  });
+  useEffect(() => {
+    const container = map.getContainer();
+    container.classList.toggle('is-drawing-geometry', Boolean(coordinates));
+    return () => container.classList.remove('is-drawing-geometry');
+  }, [coordinates, map]);
+  if (!coordinates) return null;
+  const positions = coordinates.map(([lng, lat]) => [lat, lng] as [number, number]);
+  return <>
+    {positions.length > 1 && <Polyline positions={positions}
+      pathOptions={{ color: '#64d2ff', weight: 5, dashArray: '5 6' }} />}
+    {positions.map((position, index) => <CircleMarker key={`${position.join(':')}:${index}`}
+      center={position} radius={index === 0 ? 6 : 4}
+      pathOptions={{ color: '#fff', fillColor: '#0a84ff', fillOpacity: 1, weight: 2 }} />)}
+  </>;
+}
+
 export default function ScaleMap({
   result,
   activity,
@@ -48,6 +75,10 @@ export default function ScaleMap({
   season,
   showExploration,
   onSelect,
+  editCoordinates,
+  onEditCoordinates,
+  revision = 0,
+  learningTasks,
 }: {
   result: ScaleFeatureCollection | null;
   activity: ScaleActivity;
@@ -55,13 +86,18 @@ export default function ScaleMap({
   season: ScaleSeason;
   showExploration: boolean;
   onSelect: (feature: ScaleAnyFeature) => void;
+  editCoordinates: number[][] | null;
+  onEditCoordinates: (coordinates: number[][]) => void;
+  revision?: number;
+  learningTasks: ScaleLearningTasks | null;
 }) {
-  const key = result ? `${result.metadata.generated_at}:${activity}` : activity;
+  const key = result ? `${result.metadata.generated_at}:${activity}:${revision}` : activity;
   const [rasterMode, setRasterMode] = useState<'satellite' | 'ndvi' | 'landcover' | 'terrain'>('satellite');
   const [showContext, setShowContext] = useState(false);
   const [showContours, setShowContours] = useState(false);
   const [showCandidates, setShowCandidates] = useState(false);
   const [showRoads, setShowRoads] = useState(true);
+  const [showLearningTasks, setShowLearningTasks] = useState(true);
   const analysisReady = Boolean(analysisId && result);
 
   return (
@@ -94,6 +130,8 @@ export default function ScaleMap({
             onChange={(event) => setShowContext(event.target.checked)} />村庄水系</label>
           <label><input type="checkbox" checked={showContours} disabled={!result}
             onChange={(event) => setShowContours(event.target.checked)} />等高线</label>
+          <label><input type="checkbox" checked={showLearningTasks} disabled={!learningTasks?.features.length}
+            onChange={(event) => setShowLearningTasks(event.target.checked)} />现场采样</label>
         </div>
       </div>
 
@@ -130,22 +168,31 @@ export default function ScaleMap({
       }
       {result?.layers?.candidate_corridors && showCandidates &&
         <GeoJSON
+          key={`${key}:candidates`}
           data={result.layers.candidate_corridors as GeoJSON.GeoJsonObject}
           style={(feature) => {
             const properties = feature?.properties;
             const colors: Record<string, string> = { field_edge: '#a3e635', riparian: '#38bdf8', forest_gap: '#c084fc' };
-            return { color: colors[properties?.candidate_type] ?? '#d4d4d8', weight: 2.5,
+            const state = properties?.verification_state;
+            return { color: state === 'evidence_conflict' ? '#bf5af2'
+              : state === 'human_disputed' ? '#ff9f0a' : colors[properties?.candidate_type] ?? '#d4d4d8',
+              weight: state === 'evidence_conflict' ? 5 : 2.5,
               opacity: properties?.confidence < 0.5 ? 0.45 : 0.85,
-              dashArray: properties?.verification_state === 'verified' ? undefined : '7 6' };
+              dashArray: state === 'verified' ? undefined : state === 'evidence_conflict' ? '3 5' : '7 6' };
           }}
-          onEachFeature={(feature, layer) => layer.on('click', () => onSelect(feature as unknown as ScaleAnyFeature))}
+          onEachFeature={(feature, layer) => layer.on('click', () => {
+            if (editCoordinates === null) onSelect(feature as unknown as ScaleAnyFeature);
+          })}
         />
       }
       {showExploration && result?.layers?.scenic_loops &&
-        <GeoJSON data={result.layers.scenic_loops as GeoJSON.GeoJsonObject}
-          style={(feature) => ({ color: feature?.properties?.route_type === 'verified_route' ? '#30d158' : '#ff9f0a',
+        <GeoJSON key={`${key}:routes`} data={result.layers.scenic_loops as GeoJSON.GeoJsonObject}
+          style={(feature) => ({ color: feature?.properties?.observation_state === 'evidence_conflict'
+            ? '#bf5af2' : feature?.properties?.route_type === 'verified_route' ? '#30d158' : '#ff9f0a',
             weight: 5, opacity: 0.85, dashArray: feature?.properties?.navigable ? undefined : '10 7' })}
-          onEachFeature={(feature, layer) => layer.on('click', () => onSelect(feature as unknown as ScaleAnyFeature))} />
+          onEachFeature={(feature, layer) => layer.on('click', () => {
+            if (editCoordinates === null) onSelect(feature as unknown as ScaleAnyFeature);
+          })} />
       }
       {result && showRoads &&
         <GeoJSON
@@ -155,20 +202,40 @@ export default function ScaleMap({
             const properties = feature?.properties as ScaleRoadProperties;
             const rawScore = properties[ACTIVITY_SCORE[activity]];
             const score = typeof rawScore === 'number' ? rawScore : 0;
+            const state = properties.observation_state;
+            const evidenceColor = state === 'evidence_conflict' ? '#bf5af2'
+              : state === 'human_disputed' ? '#ff9f0a'
+                : state === 'verified' ? '#30d158' : null;
             return {
-              color: scoreColor(score),
-              weight: 2 + properties.confidence * 3,
+              color: evidenceColor ?? scoreColor(score),
+              weight: evidenceColor ? 5 : 2 + properties.confidence * 3,
               opacity: 0.85,
-              dashArray:
-                properties.observation_state === 'inferred_unverified' ? '7 6' : undefined,
+              dashArray: state === 'evidence_conflict' ? '3 5' : state === 'human_disputed' ? '10 5'
+                : state === 'inferred_unverified' ? '7 6' : undefined,
             };
           }}
           onEachFeature={(feature, layer) => {
             const scaleFeature = feature as unknown as ScaleAnyFeature;
-            layer.on('click', () => onSelect(scaleFeature));
+            layer.on('click', () => {
+              if (editCoordinates === null) onSelect(scaleFeature);
+            });
           }}
         />
       }
+      {showLearningTasks && learningTasks && <GeoJSON key={`${key}:learning-tasks`}
+        data={learningTasks as unknown as GeoJSON.GeoJsonObject}
+        style={(feature) => ({ color: '#64d2ff', weight: 5,
+          opacity: .35 + Number(feature?.properties?.learning_priority ?? 0) * .65,
+          dashArray: '2 7' })}
+        onEachFeature={(feature, layer) => {
+          const properties = feature.properties;
+          layer.bindTooltip(`采样优先级 ${Math.round(properties.learning_priority * 100)} · ${
+            properties.learning_reasons.join('；')}`, { direction: 'top' });
+          layer.on('click', () => {
+            if (editCoordinates === null) onSelect(feature as unknown as ScaleAnyFeature);
+          });
+        }} />}
+      <GeometryEditor coordinates={editCoordinates} onChange={onEditCoordinates} />
       <FitResult result={result} />
     </MapContainer>
   );

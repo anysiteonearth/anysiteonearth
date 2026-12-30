@@ -5,14 +5,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libexpat1 ffmpeg \
+    && apt-get install -y --no-install-recommends libexpat1 libgomp1 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml ./
 RUN mkdir scale \
     && touch scale/__init__.py \
-    && pip install . \
+    && pip install '.[ml]' \
     && rm -rf scale
 COPY scale ./scale
 
