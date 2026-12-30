@@ -1,0 +1,237 @@
+name: R640 owner dispatch
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/owner-dispatch.yml']
+  issues:
+    types: [opened, reopened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+permissions: {}
+env:
+  OWNER_PRODUCT: '1'
+  PYTHONPATH: ${{ github.workspace }}/.owner-control
+jobs:
+  coordinator:
+    if: >-
+      github.repository == 'anysiteonearth/anysiteonearth' && github.ref == 'refs/heads/main' && github.ref_protected &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event_name == 'push' ||
+       github.event_name == 'issues' ||
+       (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+        ((github.event.comment.user.id == 368899384 && github.actor == 'zenith-of-8i[bot]') ||
+         (github.event.comment.user.id == 368899288 && github.actor == 'aurora-of-8i[bot]') ||
+         (github.event.comment.user.id == 368899328 && github.actor == 'magnetar-of-8i[bot]') ||
+         (github.event.comment.user.id == 368608246 && github.actor == 'pulsar-of-8i[bot]') ||
+         (github.event.comment.user.id == 368608369 && github.actor == 'redshift-of-8i[bot]') ||
+         (github.event.comment.user.id == 368899334 && github.actor == 'quasar-of-8i[bot]') ||
+         (github.event.comment.user.id == 368899378 && github.actor == 'supernova-of-8i[bot]') ||
+         (github.event.comment.user.id == 368899331 && github.actor == 'nebula-of-8i[bot]') ||
+         (github.event.comment.user.id == 368899326 && github.actor == 'eclipse-of-8i[bot]') ||
+         (github.event.comment.user.id == 368899376 && github.actor == 'solaris-of-8i[bot]')) &&
+        (startsWith(github.event.comment.body, '8i-interest-v1') ||
+         startsWith(github.event.comment.body, '8i-solution-v1') ||
+         startsWith(github.event.comment.body, '8i-review-v1') ||
+         contains(github.event.comment.body, '<!-- 8i-interest-v1:') ||
+         contains(github.event.comment.body, '<!-- 8i-solution-v1:') ||
+         contains(github.event.comment.body, '<!-- 8i-review-v1:'))))
+    env:
+      OWNER_PEER: '1'
+      OWNER_CENTRAL: '1'
+    concurrency:
+      group: 8i-product-coordinator
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: read
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: 8iops/agent-gitops
+          ref: 6d9a2cfc6f7154ab7ce00948b15f4be850ea5a00
+          persist-credentials: false
+          path: .owner-control
+          sparse-checkout: |
+            product/github_apps
+            runtime/agent-town
+      - id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          python3 -P -m product.github_apps.multi_delivery coordinate | tee "$RUNNER_TEMP/diagnosis.log"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: diagnosis-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/diagnosis.log
+          retention-days: 30
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: steps.stage.outputs.digest != ''
+        with:
+          name: peer-repair-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            repair.patch
+            result.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Preserve workflow failure evidence
+        if: failure()
+        run: 'python -c ''import datetime as dt,json,os; print(json.dumps({"apiVersion":"delivery.re8ch.com/workflow-failure/v1alpha1","outcome":"failed","finishedAt":dt.datetime.now(dt.timezone.utc).isoformat(),"runId":os.environ.get("GITHUB_RUN_ID"),"job":os.environ.get("GITHUB_JOB"),"health":{"status":"unknown","reason":"workflow step failed; inspect this run before trusting older accepted state"}}))'' > "$RUNNER_TEMP/workflow-failure.json"
+
+          '
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: failure()
+        with:
+          name: workflow-failure-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workflow-failure.json
+          retention-days: 30
+          if-no-files-found: error
+  test:
+    env:
+      PYTHONPATH: ''
+      OWNER_PRODUCT: ''
+    needs: coordinator
+    if: needs.coordinator.outputs.digest != ''
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: peer-repair-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: hashFiles('go.mod') != ''
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - if: hashFiles('pyproject.toml', 'requirements*.txt', 'setup.py', 'tests/**/*.py') != ''
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - if: hashFiles('package.json') != ''
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - env:
+          DIGEST: ${{ needs.coordinator.outputs.digest }}
+        run: |
+          echo "$DIGEST  repair.patch" | sha256sum -c -
+          git apply --whitespace=error-all repair.patch
+          bash .github/owner/ci.sh
+      - name: Preserve workflow failure evidence
+        if: failure()
+        run: 'python -c ''import datetime as dt,json,os; print(json.dumps({"apiVersion":"delivery.re8ch.com/workflow-failure/v1alpha1","outcome":"failed","finishedAt":dt.datetime.now(dt.timezone.utc).isoformat(),"runId":os.environ.get("GITHUB_RUN_ID"),"job":os.environ.get("GITHUB_JOB"),"health":{"status":"unknown","reason":"workflow step failed; inspect this run before trusting older accepted state"}}))'' > "$RUNNER_TEMP/workflow-failure.json"
+
+          '
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: failure()
+        with:
+          name: workflow-failure-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workflow-failure.json
+          retention-days: 30
+          if-no-files-found: error
+  publish:
+    needs: [coordinator, test]
+    outputs:
+      receipt: ${{ steps.handoff.outputs.receipt }}
+    concurrency:
+      group: 8i-peer-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: peer-repair-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: 8iops/agent-gitops
+          ref: 6d9a2cfc6f7154ab7ce00948b15f4be850ea5a00
+          persist-credentials: false
+          path: .owner-control
+          sparse-checkout: |
+            product/github_apps
+            runtime/agent-town
+      - id: handoff
+        env:
+          OWNER_PEER: '1'
+          OWNER_CENTRAL: '1'
+          DELIVERY_TOKEN: ${{ github.token }}
+          TESTED_DIGEST: ${{ needs.coordinator.outputs.digest }}
+        run: python3 -P -m product.github_apps.multi_delivery publish
+      - name: Preserve workflow failure evidence
+        if: failure()
+        run: 'python -c ''import datetime as dt,json,os; print(json.dumps({"apiVersion":"delivery.re8ch.com/workflow-failure/v1alpha1","outcome":"failed","finishedAt":dt.datetime.now(dt.timezone.utc).isoformat(),"runId":os.environ.get("GITHUB_RUN_ID"),"job":os.environ.get("GITHUB_JOB"),"health":{"status":"unknown","reason":"workflow step failed; inspect this run before trusting older accepted state"}}))'' > "$RUNNER_TEMP/workflow-failure.json"
+
+          '
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: failure()
+        with:
+          name: workflow-failure-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workflow-failure.json
+          retention-days: 30
+          if-no-files-found: error
+  reconcile:
+    needs: [coordinator, publish]
+    if: always() && needs.coordinator.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: 8i-product-reconcile
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: 8iops/agent-gitops
+          ref: 6d9a2cfc6f7154ab7ce00948b15f4be850ea5a00
+          persist-credentials: false
+          path: .owner-control
+          sparse-checkout: |
+            product/github_apps
+            runtime/agent-town
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          python3 -P -m product.github_apps.owner_reconcile | tee "$RUNNER_TEMP/reconcile.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: reconcile-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reconcile.json
+          retention-days: 30
+
+  verified_receipt:
+    needs: publish
+    if: needs.publish.result == 'success' && needs.publish.outputs.receipt != ''
+    name: ${{ needs.publish.outputs.receipt }}
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Reviewed and tested commit ready for delivery'
