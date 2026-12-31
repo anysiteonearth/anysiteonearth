@@ -22,6 +22,7 @@ from .config import Settings
 from .context import SiteContextSource, site_document
 from .heights import estimate_heights
 from .imagery import SceneImage, create_imagery
+from .population import PopulationSource
 from .overture import OvertureSource
 from .schemas import SceneCreate
 from .sources import OSMSource, SourceError
@@ -60,6 +61,7 @@ class SiteSceneCompiler:
             settings.cache_dir / "osm", settings.overpass_retries,
             settings.overpass_cache_ttl_hours), settings.scene_max_buildings)
         self.context = SiteContextSource(self.overture)
+        self.population = PopulationSource()
         self.profile_provider = RegionProfileProvider(settings)
         settings.scene_asset_dir.mkdir(parents=True, exist_ok=True)
 
@@ -106,6 +108,14 @@ class SiteSceneCompiler:
         progress("reading_surroundings", 32)
         context = self.context.fetch(request.bbox, extent)
         warnings += context["warnings"]
+        population = None
+        population_state = "observed"
+        try:
+            population = self.population.fetch(request.bbox)
+        except SourceError as error:
+            population_state = "unavailable" if error.retryable else "no_records"
+            if error.retryable:
+                warnings.append({"code": error.code, "message": str(error), "retryable": True})
 
         progress("classifying_regional_archetype", 38)
         rng = random.Random(request.seed)
@@ -223,6 +233,9 @@ class SiteSceneCompiler:
                    "license": "CDLA-Permissive 2.0 / Apache 2.0" if name == "places" else "ODbL 1.0",
                    "shown_count": len(context["layers"][name]), "captured_at": None}
                   for name, state in context["states"].items()),
+                {"name": PopulationSource.name, "state": population_state, "license": "CC BY 4.0",
+                 "attribution": "European Commission, Joint Research Centre",
+                 "captured_at": None, "reference_year": 2020, "native_resolution_m": 90},
                 {"name": "south_china_rural_v1", "state": "inferred",
                  "quality": .42, "visible_by_default": False},
             ],
@@ -233,7 +246,7 @@ class SiteSceneCompiler:
             "operations": [], "generated_at": datetime.now(timezone.utc).isoformat(),
         }
         (asset_dir / "site.json").write_text(
-            json.dumps(site_document(manifest, mapped.buildings, context), ensure_ascii=False,
+            json.dumps(site_document(manifest, mapped.buildings, context, population), ensure_ascii=False,
                        separators=(",", ":")), encoding="utf-8")
         (asset_dir / "scene.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         progress("scene_ready", 96)

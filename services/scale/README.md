@@ -137,3 +137,11 @@ are configured; they never return simulated success.
 
 Source limitations and acquisition failures are returned in result metadata;
 the engine never substitutes generated imagery or invented spectral values.
+
+## Residents around a site
+
+Scenes read about 7.5 km of the European Commission's GHS-POP R2023A grid (2020, 3 arc-seconds,
+CC BY 4.0) into `site.json`. It counts residents only: it says nothing about workers, shoppers or
+footfall, and it tends to place too many people in office districts. `spread` is the factor by which
+the count may be off, taken from its disagreement with Meta's HRSL grid in 20 cities
+(`scripts/compare_population.py`). Mainland China is not in HRSL, so the spread there is an assumption.

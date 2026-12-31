@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 
+from scale.population import PopulationGrid
 from scale.api import app, get_repository, settings
 import httpx
 from PIL import Image
@@ -73,12 +74,18 @@ class StubContext:
                 "release": "test", "warnings": [], "place_total": 0}
 
 
+class StubPopulation:
+    def fetch(self, _bbox):
+        return PopulationGrid(110, 30, .001, 1, 2, [3.5, 4])
+
+
 def stub_compiler(tmp_path):
     compiler = SiteSceneCompiler(Settings(scene_asset_dir=tmp_path, cache_dir=tmp_path))
     compiler.terrain = StubTerrain()
     compiler.imagery = StubImagery()
     compiler.buildings = StubBuildings()
     compiler.context = StubContext()
+    compiler.population = StubPopulation()
     compiler.profile_provider = StubProfile()
     return compiler
 
