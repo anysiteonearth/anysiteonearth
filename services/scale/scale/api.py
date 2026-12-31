@@ -1,8 +1,10 @@
 from contextlib import asynccontextmanager
+import gzip
 import logging
 import json
+import re
 from threading import Event, Thread
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -12,7 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from .config import settings
+from .exports import FORMATS, SiteExport
 from .geo import validate_bbox_size
+from .plan import SitePlan
 from .schemas import (
     AnalysisAccepted,
     AnalysisCreate,
@@ -85,7 +89,7 @@ async def lifespan(_: FastAPI):
 
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Anysite Scale", version="1.5.0", lifespan=lifespan)
+app = FastAPI(title="Anysite Scale", version="1.6.0", lifespan=lifespan)
 app.add_middleware(StripPublicPrefixMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -132,7 +136,8 @@ async def validation_error_handler(_: Request, error: RequestValidationError) ->
             "code": "VALIDATION_ERROR",
             "message": "Request validation failed",
             "retryable": False,
-            "details": {"errors": error.errors()},
+            "details": {"errors": [{key: value for key, value in item.items() if key != "ctx"}
+                                   for item in error.errors()]},
         },
     )
 
@@ -152,7 +157,7 @@ async def upstream_storage_error_handler(_: Request, error: httpx.HTTPError) -> 
 
 @app.get("/healthz")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.5.0"}
+    return {"status": "ok", "version": "1.6.0"}
 
 
 @app.get("/readyz")
@@ -268,8 +273,9 @@ def create_scene_revision(scene_id: UUID, request: SceneRevisionCreate,
     asset_dir = settings.scene_asset_dir / str(scene_id)
     asset_dir.mkdir(parents=True, exist_ok=True)
     source_name = previous_manifest["gaussian"]["asset"].rsplit("/", 1)[-1]
-    rewrite_gaussian_ply(asset_dir / source_name, asset_dir / f"scene-r{revision}.ply",
-                         previous_manifest, manifest, operations)
+    if any(operation["target_ids"] for operation in operations):
+        rewrite_gaussian_ply(asset_dir / source_name, asset_dir / f"scene-r{revision}.ply",
+                             previous_manifest, manifest, operations)
     try:
         saved = storage.create_scene_revision(scene_id, request.base_revision, operations, manifest)
     except ValueError as error:
@@ -311,11 +317,13 @@ def create_scene_capture(scene_id: UUID, request: SceneCaptureCreate,
 
 
 @app.get("/v1/scenes/{scene_id}/assets/{asset_name}")
-def get_scene_asset(scene_id: UUID, asset_name: str, view_token: str = Query(min_length=16),
-                    storage: Repository = Depends(get_repository)) -> FileResponse:
+def get_scene_asset(scene_id: UUID, asset_name: str, request: Request,
+                    view_token: str = Query(min_length=16),
+                    storage: Repository = Depends(get_repository)) -> Response:
     require_scene(scene_id, storage)
     require_scene_token(scene_id, view_token, storage)
-    allowed = asset_name in {"scene.json", "scene.ply"} or (
+    allowed = asset_name in {
+        "scene.json", "scene.ply", "site.json", "imagery.png"} or (
         asset_name.startswith("scene-r") and asset_name.endswith((".json", ".ply")) and
         asset_name[7:asset_name.rfind(".")].isdigit())
     if not allowed:
@@ -325,9 +333,47 @@ def get_scene_asset(scene_id: UUID, asset_name: str, view_token: str = Query(min
     if not path.exists():
         raise HTTPException(404, detail={"code": "SCENE_ASSET_NOT_FOUND",
             "message": "Scene asset is not available", "retryable": False, "details": {}})
+    if asset_name.endswith(".png"):
+        return FileResponse(path, media_type="image/png")
     media_type = "application/json" if asset_name.endswith(".json") else "application/octet-stream"
+    # A standard scene shrinks to about a sixth of its size.
+    if accepts_gzip(request.headers.get("accept-encoding", "")):
+        return Response(gzip.compress(path.read_bytes(), compresslevel=6), media_type=media_type,
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding",
+                                 "Content-Disposition": f'inline; filename="{asset_name}"'})
     return FileResponse(path, media_type=media_type, filename=asset_name,
-                        content_disposition_type="inline")
+                        content_disposition_type="inline", headers={"Vary": "Accept-Encoding"})
+
+
+@app.get("/v1/scenes/{scene_id}/exports/{format_name}")
+def export_scene(scene_id: UUID, format_name: Literal["geojson", "glb", "dxf"],
+                 view_token: str = Query(min_length=16),
+                 scheme: str | None = Query(default=None, max_length=120),
+                 storage: Repository = Depends(get_repository)) -> Response:
+    """Site geometry with the saved height corrections and, on request, one massing scheme."""
+    item = require_scene(scene_id, storage)
+    require_scene_token(scene_id, view_token, storage)
+    path = settings.scene_asset_dir / str(scene_id) / "site.json"
+    if item["status"] != AnalysisStatus.completed.value or not path.exists():
+        raise HTTPException(409, detail={"code": "SCENE_EXPORT_UNAVAILABLE",
+            "message": "This scene has no site file; generate it again to export",
+            "retryable": False, "details": {}})
+    plan = SitePlan.model_validate(item["result"]["manifest"].get("plan") or {})
+    if scheme and scheme not in {entry.id for entry in plan.schemes}:
+        raise HTTPException(404, detail={"code": "SCHEME_NOT_FOUND",
+            "message": "The scheme is not part of the saved plan", "retryable": False, "details": {}})
+    media_type, render = FORMATS[format_name]
+    content = render(SiteExport(json.loads(path.read_text(encoding="utf-8")), plan, scheme))
+    return Response(content, media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="site-{str(scene_id)[:8]}.{format_name}"'})
+
+
+def accepts_gzip(header: str) -> bool:
+    for item in header.lower().split(","):
+        name, *params = (part.strip() for part in item.split(";"))
+        if name == "gzip":
+            return not any(re.fullmatch(r"q=0(\.0*)?", param) for param in params)
+    return False
 
 
 @app.post("/v1/twins", response_model=TwinAccepted, status_code=202)
