@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     scene_asset_dir: Path = Path("/var/cache/scale/scenes")
     scene_max_side_km: float = 1.5
     scene_max_buildings: int = 1500
+    scene_imagery: str = "sentinel2"  # sentinel2 | esri (needs an Esri licence) | none
     scene_gpu_enabled: bool = False
     scene_gpu_command: str = ""
     scene_generation_base_url: str = ""
