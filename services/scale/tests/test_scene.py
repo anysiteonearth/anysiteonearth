@@ -66,11 +66,19 @@ class StubProfile:
                 "vegetation_clusters": 20, "provider": "test"}
 
 
+class StubContext:
+    def fetch(self, bbox, extent):
+        return {"layers": {"roads": [], "places": [], "transit": [], "water": []},
+                "states": {name: "no_records" for name in ("roads", "places", "transit", "water")},
+                "release": "test", "warnings": [], "place_total": 0}
+
+
 def stub_compiler(tmp_path):
     compiler = SiteSceneCompiler(Settings(scene_asset_dir=tmp_path, cache_dir=tmp_path))
     compiler.terrain = StubTerrain()
     compiler.imagery = StubImagery()
     compiler.buildings = StubBuildings()
+    compiler.context = StubContext()
     compiler.profile_provider = StubProfile()
     return compiler
 
