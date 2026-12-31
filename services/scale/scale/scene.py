@@ -360,10 +360,14 @@ def apply_operations(manifest: dict[str, Any], operations: list[dict[str, Any]],
                 item.setdefault("appearance", {}).update(payload)
         elif kind == "set_environment":
             output.setdefault("environment", {}).update(payload)
+        elif kind == "set_site_plan":
+            output["plan"] = payload
         elif kind == "replace_archetype":
             output["archetype"] = str(payload.get("archetype", output.get("archetype")))
     output["revision"] = revision
-    output.setdefault("operations", []).extend(operations)
+    # A plan replaces the previous one; its history lives in the scene revisions.
+    output.setdefault("operations", []).extend(
+        item for item in operations if item["type"] != "set_site_plan")
     return output
 
 

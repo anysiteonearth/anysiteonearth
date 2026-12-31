@@ -4,7 +4,7 @@ import logging
 import json
 import re
 from threading import Event, Thread
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -14,7 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from .config import settings
+from .exports import FORMATS, SiteExport
 from .geo import validate_bbox_size
+from .plan import SitePlan
 from .schemas import (
     AnalysisAccepted,
     AnalysisCreate,
@@ -134,7 +136,8 @@ async def validation_error_handler(_: Request, error: RequestValidationError) ->
             "code": "VALIDATION_ERROR",
             "message": "Request validation failed",
             "retryable": False,
-            "details": {"errors": error.errors()},
+            "details": {"errors": [{key: value for key, value in item.items() if key != "ctx"}
+                                   for item in error.errors()]},
         },
     )
 
@@ -270,8 +273,9 @@ def create_scene_revision(scene_id: UUID, request: SceneRevisionCreate,
     asset_dir = settings.scene_asset_dir / str(scene_id)
     asset_dir.mkdir(parents=True, exist_ok=True)
     source_name = previous_manifest["gaussian"]["asset"].rsplit("/", 1)[-1]
-    rewrite_gaussian_ply(asset_dir / source_name, asset_dir / f"scene-r{revision}.ply",
-                         previous_manifest, manifest, operations)
+    if any(operation["target_ids"] for operation in operations):
+        rewrite_gaussian_ply(asset_dir / source_name, asset_dir / f"scene-r{revision}.ply",
+                             previous_manifest, manifest, operations)
     try:
         saved = storage.create_scene_revision(scene_id, request.base_revision, operations, manifest)
     except ValueError as error:
@@ -339,6 +343,29 @@ def get_scene_asset(scene_id: UUID, asset_name: str, request: Request,
                                  "Content-Disposition": f'inline; filename="{asset_name}"'})
     return FileResponse(path, media_type=media_type, filename=asset_name,
                         content_disposition_type="inline", headers={"Vary": "Accept-Encoding"})
+
+
+@app.get("/v1/scenes/{scene_id}/exports/{format_name}")
+def export_scene(scene_id: UUID, format_name: Literal["geojson", "glb", "dxf"],
+                 view_token: str = Query(min_length=16),
+                 scheme: str | None = Query(default=None, max_length=120),
+                 storage: Repository = Depends(get_repository)) -> Response:
+    """Site geometry with the saved height corrections and, on request, one massing scheme."""
+    item = require_scene(scene_id, storage)
+    require_scene_token(scene_id, view_token, storage)
+    path = settings.scene_asset_dir / str(scene_id) / "site.json"
+    if item["status"] != AnalysisStatus.completed.value or not path.exists():
+        raise HTTPException(409, detail={"code": "SCENE_EXPORT_UNAVAILABLE",
+            "message": "This scene has no site file; generate it again to export",
+            "retryable": False, "details": {}})
+    plan = SitePlan.model_validate(item["result"]["manifest"].get("plan") or {})
+    if scheme and scheme not in {entry.id for entry in plan.schemes}:
+        raise HTTPException(404, detail={"code": "SCHEME_NOT_FOUND",
+            "message": "The scheme is not part of the saved plan", "retryable": False, "details": {}})
+    media_type, render = FORMATS[format_name]
+    content = render(SiteExport(json.loads(path.read_text(encoding="utf-8")), plan, scheme))
+    return Response(content, media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="site-{str(scene_id)[:8]}.{format_name}"'})
 
 
 def accepts_gzip(header: str) -> bool:
