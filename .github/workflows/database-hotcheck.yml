@@ -1,5 +1,7 @@
 name: PostgreSQL hotload and API hotcheck
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:
