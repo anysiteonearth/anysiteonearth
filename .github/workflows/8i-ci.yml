@@ -23,6 +23,10 @@ jobs:
           cache: pip
           cache-dependency-path: services/scale/pyproject.toml
       - name: Exercise Scale from source without publishing an image
+        env:
+          SCALE_CACHE_DIR: ${{ runner.temp }}/scale
+          SCALE_TWIN_ASSET_DIR: ${{ runner.temp }}/scale/twins
+          SCALE_SCENE_ASSET_DIR: ${{ runner.temp }}/scale/scenes
         run: |
           python -m pip install '.[test]'
           python -m pytest tests
