@@ -1,5 +1,6 @@
 """Check schema reload with two independent, short-lived API sessions."""
 import base64
+import hashlib
 import hmac
 import json
 import os
