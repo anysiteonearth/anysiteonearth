@@ -37,7 +37,9 @@ function createPinIcon(): L.DivIcon {
 interface MapSelectorProps {
   onCoordinateSelect: (coords: Coordinates) => void;
   selectedCoordinates: Coordinates | null;
-  onRegionSelect?: (region: Region) => void;
+  onRegionSelect: (region: Region, center: Coordinates) => void;
+  onStatus: (message: string) => void;
+  initialCenter: Coordinates | null;
   selectedRegion?: Region | null;
   selectionMode: 'point' | 'region';
 }
@@ -47,24 +49,31 @@ function MapInteraction({
   selectionMode,
   onCoordinateSelect,
   onRegionSelect,
+  onStatus,
   setDraftBounds,
   firstCorner,
   setFirstCorner,
 }: {
   selectionMode: 'point' | 'region';
   onCoordinateSelect: (c: Coordinates) => void;
-  onRegionSelect?: (r: Region) => void;
+  onRegionSelect: MapSelectorProps['onRegionSelect'];
+  onStatus: MapSelectorProps['onStatus'];
   setDraftBounds: (b: LatLngBoundsExpression | null) => void;
   firstCorner: L.LatLng | null;
   setFirstCorner: (v: L.LatLng | null) => void;
 }) {
   const map = useMapEvents({
     click(e) {
+      if (Math.abs(e.latlng.lng) > 180 || Math.abs(e.latlng.lat) > 85.051129) {
+        onStatus('Choose a location within the satellite map.');
+        return;
+      }
       if (selectionMode === 'point') {
         onCoordinateSelect({ lat: e.latlng.lat, lng: e.latlng.lng });
       } else {
         if (!firstCorner) {
           setFirstCorner(e.latlng);
+          onStatus('First corner set. Choose the opposite corner.');
         } else {
           const b = L.latLngBounds(firstCorner, e.latlng);
           const region: Region = {
@@ -73,8 +82,11 @@ function MapInteraction({
             east: b.getEast(),
             west: b.getWest(),
           };
-          onRegionSelect?.(region);
-          onCoordinateSelect({
+          if (region.north === region.south || region.east === region.west) {
+            onStatus('Choose an opposite corner with a different latitude and longitude.');
+            return;
+          }
+          onRegionSelect(region, {
             lat: b.getCenter().lat,
             lng: b.getCenter().lng,
           });
@@ -139,7 +151,9 @@ export default function MapSelector({
   onCoordinateSelect,
   selectedCoordinates,
   onRegionSelect,
+  onStatus,
   selectedRegion,
+  initialCenter,
   selectionMode,
 }: MapSelectorProps) {
   const [pinIcon, setPinIcon] = useState<L.DivIcon | null>(null);
@@ -159,20 +173,24 @@ export default function MapSelector({
 
   return (
     <MapContainer
-      center={[30, 15]}
-      zoom={3}
+      {...(regionBounds
+        ? { bounds: regionBounds }
+        : { center: initialCenter ?? { lat: 30, lng: 15 }, zoom: initialCenter ? 13 : 3 })}
+      maxBounds={[[-85.051129, -180], [85.051129, 180]]}
+      scrollWheelZoom={false}
       style={{ width: '100%', height: '100%' }}
-      zoomControl={false}
-      attributionControl={false}
     >
       {/* ESRI World Imagery – satellite tiles, no API key required */}
       <TileLayer
         url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+        attribution="Esri"
+        noWrap
         maxZoom={19}
       />
       {/* Country/city label overlay */}
       <TileLayer
         url="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
+        noWrap
         maxZoom={19}
         opacity={0.75}
       />
@@ -181,6 +199,7 @@ export default function MapSelector({
         selectionMode={selectionMode}
         onCoordinateSelect={onCoordinateSelect}
         onRegionSelect={onRegionSelect}
+        onStatus={onStatus}
         setDraftBounds={setDraftBounds}
         firstCorner={firstCorner}
         setFirstCorner={setFirstCorner}
@@ -189,6 +208,7 @@ export default function MapSelector({
       {/* First corner indicator in region mode */}
       {firstCorner && (
         <CircleMarker
+          interactive={false}
           center={firstCorner}
           radius={6}
           pathOptions={{ color: '#0A84FF', fillColor: '#0A84FF', fillOpacity: 1, weight: 2 }}
@@ -199,6 +219,7 @@ export default function MapSelector({
       {selectedCoordinates && pinIcon && (
         <Marker
           position={[selectedCoordinates.lat, selectedCoordinates.lng]}
+          interactive={false}
           icon={pinIcon}
         />
       )}
@@ -206,6 +227,7 @@ export default function MapSelector({
       {/* Confirmed region */}
       {regionBounds && (
         <Rectangle
+          interactive={false}
           bounds={regionBounds}
           pathOptions={{
             color: '#0A84FF',
@@ -219,6 +241,7 @@ export default function MapSelector({
       {/* Draft region (while drawing) */}
       {draftBounds && (
         <Rectangle
+          interactive={false}
           bounds={draftBounds}
           pathOptions={{
             color: '#0A84FF',
@@ -230,7 +253,7 @@ export default function MapSelector({
         />
       )}
 
-      <FlyTo coords={selectedCoordinates} />
+      {!selectedRegion && <FlyTo coords={selectedCoordinates} />}
     </MapContainer>
   );
 }
